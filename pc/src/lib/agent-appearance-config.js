@@ -76,6 +76,11 @@ const AGENT_OPTIONS = [
     label: "Kiro Crew",
     detail: "读取 Kiro Crew 的对话记录跟随状态，无需配置",
   },
+  {
+    id: "openchamber",
+    label: "OpenChamber",
+    detail: "读取 OpenCode 的会话数据跟随 OpenChamber，无需配置",
+  },
 ];
 
 export function agentAvailableOnPlatform(id, host = platform) {

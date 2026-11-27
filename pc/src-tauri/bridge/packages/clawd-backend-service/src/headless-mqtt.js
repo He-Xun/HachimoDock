@@ -39,7 +39,10 @@ const LEGACY_WORKING_STATUS_VALUES = new Set(["thinking", "tool_running"]);
 const KNOWN_AGENT_SOURCES = ["codex", "claude-code", "openclaw", "mimocode", "workbuddy", "devin", "deepseek-harness"];
 // Agents followed by reading their own session store (agents/*-monitor.js),
 // with no hook or plugin to install. Value: the name shown on the device.
-const STORE_MONITORED_AGENTS = new Map([["kiro-cli", "Kiro Crew"]]);
+const STORE_MONITORED_AGENTS = new Map([
+  ["kiro-cli", "Kiro Crew"],
+  ["openchamber", "OpenChamber"],
+]);
 
 function requireOptional(name) {
   try {
@@ -2712,6 +2715,20 @@ async function main() {
     }
   }
 
+  let openChamberMonitor = { stop() {} };
+  if (followedMonitored.includes("openchamber")) {
+    try {
+      const { startOpenCodeDbMonitor } = require("../../../agents/opencode-db-monitor");
+      openChamberMonitor = startOpenCodeDbMonitor({
+        onState: (payload) => publishClawdState({ publisher, metricsTracker, includeRaw: false }, payload),
+        onUnavailable: () => log("warn", "OpenCode database unavailable"),
+      });
+      log("info", "openchamber database monitor started", {});
+    } catch (error) {
+      log("warn", "openchamber database monitor not started", { error: String(error?.message || error) });
+    }
+  }
+
   const dshMonitor = require("../../../agents/dsh-status-monitor").startDshMonitor({
     enabled: config.dsh.enabled,
     onState: (payload, options) => publisher.publishSource(enrichPayloadMetrics(metricsTracker, payload), options),
@@ -2834,6 +2851,7 @@ async function main() {
     antigravityMonitor.stop();
     hermesMonitor.stop();
     kiroCrewMonitor.stop();
+    openChamberMonitor.stop();
     dshMonitor.stop();
     server.stop();
     publisher.stop();
