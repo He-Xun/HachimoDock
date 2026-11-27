@@ -71,6 +71,11 @@ const AGENT_OPTIONS = [
     label: "Kiro",
     detail: "通过 Kiro hooks 跟随 Kiro IDE / CLI 会话状态与气泡；暂不支持语音输入",
   },
+  {
+    id: "kiro-cli",
+    label: "Kiro Crew",
+    detail: "读取 Kiro Crew 的对话记录跟随状态，无需配置",
+  },
 ];
 
 export function agentAvailableOnPlatform(id, host = platform) {

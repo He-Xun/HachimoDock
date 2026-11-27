@@ -37,6 +37,9 @@ const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const STATUS_VALUES = new Set(["idle", "working", "speaking", "done", "reply_complete", "error", "waiting_user", "sleeping"]);
 const LEGACY_WORKING_STATUS_VALUES = new Set(["thinking", "tool_running"]);
 const KNOWN_AGENT_SOURCES = ["codex", "claude-code", "openclaw", "mimocode", "workbuddy", "devin", "deepseek-harness"];
+// Agents followed by reading their own session store (agents/*-monitor.js),
+// with no hook or plugin to install. Value: the name shown on the device.
+const STORE_MONITORED_AGENTS = new Map([["kiro-cli", "Kiro Crew"]]);
 
 function requireOptional(name) {
   try {
@@ -1696,7 +1699,10 @@ function publishClawdState(config, payload) {
         ? buildWorkBuddyHookDisplay(payload, status, event)
         : source === "devin"
           ? buildDevinCloudDisplay(payload, status, event)
-          : undefined;
+          : STORE_MONITORED_AGENTS.has(source) && payload?.display_title
+            // Same title/content rules as MiMoCode; the monitor supplies the title.
+            ? buildMiMoCodeHookDisplay(payload, status, event)
+            : undefined;
   const explicitSessionTitle = compactHookText(payload.session_title, 160);
   const sessionTitle = explicitSessionTitle
     || (display && display.title)
@@ -1753,6 +1759,21 @@ function publishClawdState(config, payload) {
     dailyTokenUsage: out.dailyTokenUsage, runId: turnId,
     tokenUsage: turnId ? messageUsage : out.tokenUsage,
   }});
+  // The device only updates its bubble from speech/text; a state alone leaves
+  // the boot-time "休息中" text and shows the topic name as the title.
+  if (STORE_MONITORED_AGENTS.has(source) && display) {
+    config.publisher.publishSpeech(source, {
+      displayTitle: display.title || "",
+      displayContent: display.content || "",
+      status,
+      event: event || undefined,
+      sessionId: enriched.sessionId,
+      sessionTitle: enriched.sessionTitle,
+      ts: enriched.ts,
+      tsMs: enriched.tsMs,
+      expiresAtMs: enriched.tsMs + SPEECH_EXPIRES_MS,
+    });
+  }
 }
 
 function workBuddyInWindowsSession(output, ownPid = process.pid) {
@@ -2608,6 +2629,25 @@ async function main() {
       reason: "No enabled hook-based Agent",
     });
   }
+  const followedSources = new Set([
+    ...config.localPublisher.enabledSources.map((id) => normalizeAgentId(id)),
+    normalizeAgentId(config.localPublisher.selectedSource || ""),
+  ].filter(Boolean));
+  const followedMonitored = [...STORE_MONITORED_AGENTS.keys()].filter((id) => followedSources.has(id));
+  // Until the first turn, the device has no bubble for these agents and titles
+  // it with the raw id ("kiro-cli"). Seed a named idle bubble.
+  for (const id of followedMonitored) {
+    const name = STORE_MONITORED_AGENTS.get(id);
+    publishClawdState({ publisher, metricsTracker, includeRaw: false }, {
+      agent_id: id,
+      state: "idle",
+      event: "follow.ready",
+      session_title: name,
+      session_title_explicit: false,
+      display_title: name,
+      display_content: "休息中",
+    });
+  }
 
   const codexMonitor = config.codex.enabled
     ? startCodexMonitor({ publisher, metricsTracker, includeRaw: config.includeRaw })
@@ -2656,6 +2696,19 @@ async function main() {
       });
     } catch {
       log("warn", "Hermes monitor requires a Node runtime with SQLite support");
+    }
+  }
+
+  let kiroCrewMonitor = { stop() {} };
+  if (followedMonitored.includes("kiro-cli")) {
+    try {
+      const { startKiroCrewMonitor } = require("../../../agents/kirocrew-monitor");
+      kiroCrewMonitor = startKiroCrewMonitor({
+        onState: (payload) => publishClawdState({ publisher, metricsTracker, includeRaw: false }, payload),
+      });
+      log("info", "kiro crew session monitor started", {});
+    } catch (error) {
+      log("warn", "kiro crew session monitor not started", { error: String(error?.message || error) });
     }
   }
 
@@ -2780,6 +2833,7 @@ async function main() {
     mimoDesktopMonitor.stop();
     antigravityMonitor.stop();
     hermesMonitor.stop();
+    kiroCrewMonitor.stop();
     dshMonitor.stop();
     server.stop();
     publisher.stop();

@@ -4080,7 +4080,7 @@ const BRIDGE_LAUNCH_AGENT_LABEL: &str = "com.petmanager.status-bridge";
 const BRIDGE_WINDOWS_STARTUP_SCRIPT_NAME: &str = "Pet Manager Status Bridge.cmd";
 const USB_STATE_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 const USB_BRIDGE_SCAN_MAX_FILES: usize = 64;
-const KNOWN_USB_STATE_SOURCES: [&str; 12] = [
+const KNOWN_USB_STATE_SOURCES: [&str; 13] = [
     "claude-code",
     "codex",
     "openclaw",
@@ -4093,6 +4093,7 @@ const KNOWN_USB_STATE_SOURCES: [&str; 12] = [
     "doubao-work",
     "trae",
     "kiro",
+    "kiro-cli",
 ];
 #[cfg(windows)]
 const CREATE_NO_WINDOW_FLAG: u32 = 0x08000000;
@@ -8170,6 +8171,33 @@ fn detect_hermes() -> DetectedAgent {
     }
 }
 
+fn detect_kiro_crew() -> DetectedAgent {
+    // The bridge follows Kiro Crew by reading the session transcripts it
+    // writes (bridge/agents/kirocrew-monitor.js), so that folder is the signal.
+    let sessions = env::var_os("KIROCREW_HOME")
+        .map(PathBuf::from)
+        .or_else(|| get_home_dir().ok().map(|home| home.join(".kiro").join("crew")))
+        .map(|crew| crew.join("sessions"));
+    let detected = sessions.as_ref().is_some_and(|path| path.is_dir());
+    DetectedAgent {
+        id: "kiro-cli".into(),
+        label: "Kiro Crew".into(),
+        detected,
+        ready: detected,
+        status: if detected { "ready" } else { "not_found" }.into(),
+        detail: if detected {
+            "读取 Kiro Crew 的对话记录跟随状态，无需配置"
+        } else {
+            "尚未找到 Kiro Crew 的对话记录"
+        }
+        .into(),
+        command_path: String::new(),
+        config_path: String::new(),
+        activity_path: sessions.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
+        can_sync_hook: false,
+    }
+}
+
 fn detect_antigravity() -> DetectedAgent {
     let home = get_home_dir().ok();
     let brain = home.as_ref().map(|home| home.join(".gemini/antigravity/brain"));
@@ -8272,6 +8300,7 @@ fn detect_local_agents_inner(devin_cloud_enabled: bool) -> Result<AgentDiscovery
         #[cfg(not(target_os = "linux"))]
         detect_desktop_work_agent("doubao-work", "豆包工作", &["DoubaoWork"]),
         detect_desktop_work_agent("trae", "TRAE", &["Trae CN", "Trae"]),
+        detect_kiro_crew(),
     ];
 
     Ok(AgentDiscoveryResponse {
@@ -12274,7 +12303,8 @@ fn usb_source_display_name(source: &str) -> String {
         "cursor" | "cursor-agent" | "cursor agent" => "Cursor".to_string(),
         "doubao-work" => "豆包工作".into(),
         "trae" => "TRAE".into(),
-        "kiro" | "kiro-ide" | "kiro-cli" => "Kiro".to_string(),
+        "kiro" | "kiro-ide" => "Kiro".to_string(),
+        "kiro-cli" | "kirocrew" | "kiro-crew" => "Kiro Crew".to_string(),
         other if !other.is_empty() => other.to_string(),
         _ => "桌宠".to_string(),
     }
