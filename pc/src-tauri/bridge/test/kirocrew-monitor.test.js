@@ -19,6 +19,21 @@ test("rows map to thinking, tool, replying and done", () => {
   assert.equal(rowToState({ role: "system" }), null);
 });
 
+test("a turn that asks the user waits for the reply", () => {
+  const options = rowToState({
+    role: "assistant",
+    content: "哪个都行\n\n[OPTIONS: 两个都验证通过了 | Kiro Crew 有问题]",
+    meta: { turn_stats: {} },
+  });
+  assert.deepEqual([options.state, options.content], ["waiting_user", "等你回复"]);
+  const question = rowToState({ role: "assistant", content: "要我继续吗？", meta: { turn_stats: {} } });
+  assert.deepEqual([question.state, question.content], ["waiting_user", "等你回复"]);
+  const plain = rowToState({ role: "assistant", content: "弄好了。", meta: { turn_stats: {} } });
+  assert.deepEqual([plain.state, plain.content], ["done", "已完成"]);
+  // Asking only counts at a turn's end: mid-turn rows are still being written.
+  assert.equal(rowToState({ role: "assistant", content: "[OPTIONS: A | B]" }).state, "working");
+});
+
 test("follows a turn, including a full-file rewrite at its end, and never replays old turns", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kirocrew-monitor-"));
   const file = path.join(dir, "dashboard_chat-1.jsonl");

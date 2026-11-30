@@ -2729,6 +2729,19 @@ async function main() {
     }
   }
 
+  let kiroCliMonitor = { stop() {} };
+  if (followedMonitored.includes("kiro-cli")) {
+    try {
+      const { startKiroCliMonitor } = require("../../../agents/kirocli-monitor");
+      kiroCliMonitor = startKiroCliMonitor({
+        onState: (payload) => publishClawdState({ publisher, metricsTracker, includeRaw: false }, payload),
+      });
+      log("info", "kiro cli session monitor started", {});
+    } catch (error) {
+      log("warn", "kiro cli session monitor not started", { error: String(error?.message || error) });
+    }
+  }
+
   const dshMonitor = require("../../../agents/dsh-status-monitor").startDshMonitor({
     enabled: config.dsh.enabled,
     onState: (payload, options) => publisher.publishSource(enrichPayloadMetrics(metricsTracker, payload), options),
@@ -2851,6 +2864,7 @@ async function main() {
     antigravityMonitor.stop();
     hermesMonitor.stop();
     kiroCrewMonitor.stop();
+    kiroCliMonitor.stop();
     openChamberMonitor.stop();
     dshMonitor.stop();
     server.stop();

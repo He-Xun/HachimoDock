@@ -8173,23 +8173,31 @@ fn detect_hermes() -> DetectedAgent {
 }
 
 fn detect_kiro_crew() -> DetectedAgent {
-    // The bridge follows Kiro Crew by reading the session transcripts it
-    // writes (bridge/agents/kirocrew-monitor.js), so that folder is the signal.
-    let sessions = env::var_os("KIROCREW_HOME")
+    // The bridge follows Kiro Crew chats (bridge/agents/kirocrew-monitor.js) and
+    // plain kiro-cli chats (bridge/agents/kirocli-monitor.js) by reading the
+    // session transcripts they write, so those folders are the signal.
+    let home = get_home_dir().ok();
+    let crew_sessions = env::var_os("KIROCREW_HOME")
         .map(PathBuf::from)
-        .or_else(|| get_home_dir().ok().map(|home| home.join(".kiro").join("crew")))
+        .or_else(|| home.as_ref().map(|home| home.join(".kiro").join("crew")))
         .map(|crew| crew.join("sessions"));
+    let cli_sessions = home.as_ref().map(|home| home.join(".kiro").join("sessions").join("cli"));
+    let sessions = if crew_sessions.as_ref().is_some_and(|path| path.is_dir()) {
+        crew_sessions
+    } else {
+        cli_sessions
+    };
     let detected = sessions.as_ref().is_some_and(|path| path.is_dir());
     DetectedAgent {
         id: "kiro-cli".into(),
-        label: "Kiro Crew".into(),
+        label: "Kiro / Kiro Crew".into(),
         detected,
         ready: detected,
         status: if detected { "ready" } else { "not_found" }.into(),
         detail: if detected {
-            "读取 Kiro Crew 的对话记录跟随状态，无需配置"
+            "读取 Kiro / Kiro Crew 的对话记录跟随状态，无需配置"
         } else {
-            "尚未找到 Kiro Crew 的对话记录"
+            "尚未找到 Kiro / Kiro Crew 的对话记录"
         }
         .into(),
         command_path: String::new(),

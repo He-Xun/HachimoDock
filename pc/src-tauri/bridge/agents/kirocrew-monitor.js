@@ -40,11 +40,19 @@ function rowToState(row) {
     return { state: "working", event: "kirocrew_tool", content: label ? `正在执行 ${label}` : "正在执行工具" };
   }
   if (row.role === "assistant") {
-    // The bubble is small: a turn's end reads "已完成", not the reply's first
-    // words, which looked like an unfinished turn on the device.
-    return row.meta && row.meta.turn_stats
-      ? { state: "done", event: "kirocrew_turn_done", content: "已完成" }
-      : { state: "working", event: "kirocrew_assistant", content: "正在回复" };
+    if (row.meta && row.meta.turn_stats) {
+      // The bubble is small: a turn's end reads "已完成", not the reply's first
+      // words, which looked like an unfinished turn on the device. A reply that
+      // asks the user something ("[OPTIONS: ...]" is Kiro Crew's ask-user
+      // trailer, a plain question ends with one) is not done: the agent is
+      // waiting for the user's answer.
+      const content = String(row.content || "");
+      const asking = /\[OPTIONS:/.test(content) || /[?？]$/.test(content.trim());
+      return asking
+        ? { state: "waiting_user", event: "kirocrew_asking", content: "等你回复" }
+        : { state: "done", event: "kirocrew_turn_done", content: "已完成" };
+    }
+    return { state: "working", event: "kirocrew_assistant", content: "正在回复" };
   }
   return null;
 }
@@ -138,8 +146,9 @@ function startKiroCrewMonitor({ onState, dir = sessionsDir(), now = () => Date.n
       if (!same) emit(file.sessionId, next, t);
     }
     primed = true;
-    // Keep a long tool call fresh so the device does not age the turn out.
-    if (last && last.state === "working" && t - last.sentAt >= REPORT_REFRESH_MS) {
+    // Keep a long tool call or a pending question fresh so the device does not
+    // age the turn out.
+    if (last && (last.state === "working" || last.state === "waiting_user") && t - last.sentAt >= REPORT_REFRESH_MS) {
       emit(last.sessionId, { state: last.state, event: "kirocrew_heartbeat", content: last.content }, t);
     }
   }

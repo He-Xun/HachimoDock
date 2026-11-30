@@ -73,8 +73,8 @@ const AGENT_OPTIONS = [
   },
   {
     id: "kiro-cli",
-    label: "Kiro Crew",
-    detail: "读取 Kiro Crew 的对话记录跟随状态，无需配置",
+    label: "Kiro / Kiro Crew",
+    detail: "读取 Kiro / Kiro Crew 的对话记录跟随状态，无需配置",
   },
   {
     id: "openchamber",
