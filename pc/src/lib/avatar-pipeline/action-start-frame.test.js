@@ -36,6 +36,18 @@ test('unknown image submissions, rejected checks and repeated poses stop before 
   assert.equal(canAutoResume({automatic:true,actions:{done:action}}),false);
 });
 
+test('a manual resume pays for one fresh frame when the earlier submission is unknowable',async()=>{
+ const old=globalThis.fetch;let posts=0;
+ globalThis.fetch=async()=>Response.json({output_text:'{"pass":true,"issues":[]}'});
+ const opts={actions:{},family:'done',reference:{bytes:new Uint8Array([1]),dataUrl:'data:image/png;base64,AQ=='},cloudBackground:{apiKey:'fixture'},thinking:{apiKey:'fixture'},commit:async()=>{},generate:async()=>{posts++;return {bytes:new Uint8Array([2]),mime:'image/png'};},normalize:async r=>r.bytes};
+ try{
+  const owner={startFrameIntent:true};
+  await assert.rejects(ensureActionStartFrame({...opts,owner}),/结果未知/);assert.equal(posts,0);
+  await ensureActionStartFrame({...opts,owner,retryReview:true});
+  assert.equal(posts,1);assert.equal(owner.startFrameApproved,true);
+ }finally{globalThis.fetch=old;}
+});
+
 test('action-specific first-frame role reaches the actual video submit request',async()=>{
  const old=globalThis.fetch;const bodies=[];
  globalThis.fetch=async(url,init={})=>{

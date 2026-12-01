@@ -59,7 +59,15 @@ async function generateAndCheckFrame({owner,actions,family,reference,cloudBackgr
  if(owner.startFrameApproved&&owner.startFrame?.bytes?.byteLength)return owner.startFrame;
  if(!owner.startFrame){
   if(!owner.startFrameRaw){
-   if(owner.startFrameIntent&&!owner.startFrameResult)throw Error('该动作首帧上次提交结果未知，已停止自动重试以避免重复收费；已有动画已保留。');
+   if(owner.startFrameIntent&&!owner.startFrameResult){
+    if(!retryReview)throw Error('该动作首帧上次提交结果未知，已停止自动重试以避免重复收费；已有动画已保留。');
+    // A manual resume accepts the documented costs ("必要时补做…会产生相应费用"):
+    // the earlier submission can never be confirmed, so pay for one fresh frame
+    // instead of blocking the whole recovery on an unknowable result. Automatic
+    // recovery keeps refusing above.
+    delete owner.startFrameIntent;
+    await commit({});
+   }
    if(!cloudBackground?.apiKey&&!owner.startFrameResult)throw Error('生成独立动作首帧需要已配置的图片处理服务');
    if(!owner.startFrameResult){owner.startFrameIntent=true;await commit({});}
    const result=await generate({...cloudBackground,imageDataUrl:identityUrl,prompt:buildActionStartPrompt(family)+correctionPrompt(owner.correctionIssues)+' 保留参考图中已有物件及其原有连接或携带关系；有手持关系时继续持握，无手臂时沿用原有支撑或连接结构，不新增手脚。物件可以随主体整体运动，禁止把原有物件隐藏或丢弃。',signal,resumeResult:owner.startFrameResult,onResult:async result=>{owner.startFrameResult=result;await commit({});}});
