@@ -337,12 +337,32 @@ async function runTask(input) {
     skipProcessing,
   } = input;
 
+  // IndexedDB journals a Blob/File as a live reference to the file on disk and
+  // copies the bytes only when the write commits; if the source file changes
+  // or disappears in between, every journal write aborts with DataError
+  // ("Failed to write blobs") and cannot be recovered. Snapshot the picker's
+  // File into memory once, at entry, before anything touches the journal.
+  let workingImageFile = imageFile;
+  if (typeof Blob !== "undefined" && imageFile instanceof Blob) {
+    try {
+      workingImageFile = new File([await imageFile.arrayBuffer()], imageFile.name || "reference.png",
+        { type: imageFile.type || "image/png" });
+    } catch (error) {
+      // A resumed legacy record may carry a File whose backing blob is gone;
+      // the pipeline tolerates that when an approved reference already exists.
+      if (!input.session?.referenceApproved || !input.session?.reference?.bytes?.byteLength) {
+        throw new Error("参考图文件已被移动、修改或删除，请重新选择图片后再开始（未产生付费请求）。", { cause: error });
+      }
+      workingImageFile = imageFile;
+    }
+  }
+
   // Incremental persistence mirrors the previous in-wizard behaviour: create
   // the appearance record on the first successful family, then append each
   // subsequent one. Keeps earlier successes safe even if the run is aborted
   // or the final family stalls in the provider's queue.
   const session = input.session || {
-    id: crypto.randomUUID(), config: publicGenerationConfig(providerConfig), imageFile,
+    id: crypto.randomUUID(), config: publicGenerationConfig(providerConfig), imageFile: workingImageFile,
     appearanceName, personality, styleDescription: input.styleDescription || '', skipProcessing, actions: {}, createdAt: Date.now(),
     distinctStartFrames: !skipProcessing && providerConfig.provider==='volcengine',
     autoCorrectStartFrames: !skipProcessing && providerConfig.provider === 'volcengine' && input.manualReview !== true,
@@ -415,7 +435,7 @@ async function runTask(input) {
     const result = await runAvatarPipeline({
       styleDescription:session.styleDescription || '',
       distinctStartFrames:session.distinctStartFrames === true,
-      imageFile,
+      imageFile: workingImageFile,
       appearanceName,
       personality,
       providerConfig,

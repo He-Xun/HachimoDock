@@ -2,6 +2,7 @@
  * IDB transactions atomically commit source/reference images, prompts and cloud IDs.
  * A submission intent without an ID is deliberately not replayable. */
 import { CUSTOM_GENERATION_FAMILIES } from "./families.js";
+import { buildImagePayload } from "./image.js";
 import { QUALITY_REVIEW_VERSION } from "./quality.js";
 import { DEFAULT_VOLCANO_IMAGE_MODEL } from "./providers/volcano-image.js";
 
@@ -194,6 +195,83 @@ function compactFinishedSession(session) {
   return actions ? { ...session, actions } : session;
 }
 
+// IndexedDB stores a Blob/File as a reference to the file on disk and copies
+// the bytes only when the write commits. If the source file is edited, moved
+// or deleted in between, the transaction aborts with DataError ("Failed to
+// write blobs") and every later write of the same value fails identically.
+// The journal must therefore never hold a live Blob: at the write boundary
+// each Blob is read into plain bytes first, and a Blob whose backing file is
+// already gone is dropped with a marker so the rest of the record survives.
+async function blobSnapshot(value) {
+  try {
+    return { bytes: new Uint8Array(await value.arrayBuffer()), filename: value.name || "reference.png", mime: value.type || "image/png" };
+  } catch {
+    return null;
+  }
+}
+
+async function journalSafe(value) {
+  if (typeof Blob !== "undefined" && value instanceof Blob) return (await blobSnapshot(value)) || { dropped: true };
+  if (Array.isArray(value)) return Promise.all(value.map(journalSafe));
+  if (value && typeof value === "object"
+      && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)) {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (key === "imageFile" && typeof Blob !== "undefined" && item instanceof Blob) {
+        // The recovery path rebuilds the picker File from `original` bytes and
+        // the pipeline reads `session.original` as a full image payload; keep
+        // exactly that shape, and only when the session has none yet.
+        if (value.original?.bytes?.byteLength) continue;
+        try { out.original = await buildImagePayload(item); }
+        catch { out.imageFileLost = true; }
+        continue;
+      }
+      out[key] = await journalSafe(item);
+    }
+    return out;
+  }
+  return value;
+}
+
+function containsBlob(value) {
+  if (typeof Blob !== "undefined" && value instanceof Blob) return true;
+  if (Array.isArray(value)) return value.some(containsBlob);
+  if (value && typeof value === "object"
+      && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)) {
+    return Object.values(value).some(containsBlob);
+  }
+  return false;
+}
+
+// One healing pass over the journal: legacy archives may carry a live Blob
+// (the picker File). Rewriting them through `journalSafe` heals a dangling
+// blob reference that would otherwise abort every later write of the record.
+async function healArchiveBlobs(db) {
+  const entries = await new Promise((resolve, reject) => {
+    const tx = db.transaction("jobs", "readonly");
+    const collected = [];
+    const cursor = tx.objectStore("jobs").openCursor();
+    cursor.onsuccess = () => {
+      const entry = cursor.result;
+      if (!entry) return;
+      collected.push({ key: entry.key, value: entry.value });
+      entry.continue();
+    };
+    tx.oncomplete = () => resolve(collected);
+    tx.onerror = () => reject(tx.error || new Error("清理旧任务记录失败"));
+  });
+  for (const entry of entries) {
+    if (!String(entry.key).startsWith("archive:") || !containsBlob(entry.value)) continue;
+    const safe = await journalSafe(entry.value);
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction("jobs", "readwrite");
+      tx.objectStore("jobs").put(safe, entry.key);
+      tx.oncomplete = resolve;
+      tx.onabort = () => reject(tx.error || new Error("清理旧任务记录失败"));
+    });
+  }
+}
+
 function writeTransaction(db, update) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction("jobs", "readwrite");
@@ -223,32 +301,60 @@ async function writeJournal(update, message) {
     try {
       await writeTransaction(db, update);
     } catch (error) {
-      if (error?.name !== "QuotaExceededError") throw error;
-      await writeTransaction(db, compactOldArchives);
-      await writeTransaction(db, update);
+      if (error?.name === "QuotaExceededError") {
+        await writeTransaction(db, compactOldArchives);
+        await writeTransaction(db, update);
+      } else {
+        // A dangling live-Blob reference in a legacy record can abort writes;
+        // heal those archives once and retry before reporting the failure.
+        if (!(error?.name === "DataError" && /blob/i.test(String(error?.message || "")))) throw error;
+        await healArchiveBlobs(db);
+        await writeTransaction(db, update);
+      }
     }
   } catch (error) {
-    const reason = error?.name === "QuotaExceededError"
+    const cause = error?.cause || error;
+    const name = cause?.name || "";
+    const detail = String(cause?.message || "");
+    // Report the real cause instead of blaming disk space: only a storage
+    // quota is recoverable by pruning, and a lost source file is actionable.
+    if (name === "DataError" && /blob/i.test(detail)) {
+      throw new Error("参考图文件已被移动或删除，无法保存任务记录；请重新选择图片后再试。", { cause });
+    }
+    const reason = name === "QuotaExceededError"
       ? "本地任务存储配额不足。" : "本地任务记录写入失败。";
     throw new Error(message + reason, { cause: error });
   } finally { db.close(); }
 }
 
-export function saveGenerationSession(session) {
-  return writeJournal(store => store.put(compactFinishedSession(session), "current"),
+export async function saveGenerationSession(session) {
+  // Convert outside any transaction: Blob reads must not span a live IDB tx.
+  const safe = await journalSafe(compactFinishedSession(session));
+  return writeJournal(store => store.put(safe, "current"),
     "保存生成任务失败，后续付费请求已停止。");
 }
 
 // Archive the previous task and replace it in the same transaction.
-export function beginGenerationSession(session) {
-  return writeJournal(store => {
-    const request = store.get("current");
-    request.onsuccess = () => {
-      const previous = request.result;
-      if (previous && previous.id !== session.id) {
-        store.put(compactFinishedSession(previous), `archive:${previous.id || crypto.randomUUID()}`);
-      }
-      store.put(compactFinishedSession(session), "current");
-    };
-  }, "无法保留任务记录，新任务尚未提交。");
+export async function beginGenerationSession(session) {
+  // Convert outside any transaction: Blob reads must not span a live IDB tx.
+  // The previous record may be a legacy entry holding a picker File; reading
+  // it first and rewriting it through `journalSafe` keeps its archive write
+  // from aborting on a dangling blob reference.
+  const safe = await journalSafe(compactFinishedSession(session));
+  const db = await database();
+  try {
+    const previous = await new Promise((resolve, reject) => {
+      const tx = db.transaction("jobs", "readonly");
+      const request = tx.objectStore("jobs").get("current");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const archive = previous && previous.id !== session.id
+      ? await journalSafe(compactFinishedSession(previous))
+      : null;
+    return await writeJournal(store => {
+      if (archive) store.put(archive, `archive:${previous.id || crypto.randomUUID()}`);
+      store.put(safe, "current");
+    }, "无法保留任务记录，新任务尚未提交。");
+  } finally { db.close(); }
 }
