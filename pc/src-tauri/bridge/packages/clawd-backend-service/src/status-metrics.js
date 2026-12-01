@@ -74,6 +74,16 @@ function isNewTurnStartSignal(payload) {
     "sessions.changed.start",
     "sessions.changed.send",
     "sessions.changed.steer",
+    // Store-monitored agents name their turn starts explicitly: a `user` row
+    // opens a new round and an ask re-opens the conversation after a
+    // completion, so both must lift the terminal hold just like a prompt does
+    // for the hook-driven agents.
+    "opencode_user",
+    "opencode_asking",
+    "kirocrew_user",
+    "kirocrew_asking",
+    "kirocli_user",
+    "kirocli_asking",
   ].some((marker) => event.includes(marker) || reason.includes(marker));
 }
 

@@ -231,6 +231,68 @@ test("Claude terminal state ignores delayed trailing lifecycle events until a ne
   assert.equal(working.displayContent, "正在思考");
 });
 
+test("store-monitored turn-start events lift the terminal hold between rounds", () => {
+  const tracker = new SessionMetricsTracker();
+  const now = Date.now();
+  const base = { source: "opencode", sessionId: "ses_db", sessionTitle: "OpenChamber" };
+  tracker.apply({
+    ...base,
+    event: "opencode_user",
+    state: "working",
+    display: { title: "OpenChamber", content: "正在思考" },
+  }, now);
+  tracker.apply({
+    ...base,
+    event: "opencode_turn_done",
+    state: "done",
+    display: { title: "OpenChamber", content: "已完成" },
+  }, now + 10);
+
+  // Trailing rows of the finished round stay held at the terminal.
+  assert.equal(tracker.apply({
+    ...base,
+    event: "opencode_subtask",
+    state: "working",
+    display: { title: "OpenChamber", content: "正在执行子任务" },
+  }, now + 20).state, "done");
+  assert.equal(tracker.apply({
+    ...base,
+    event: "opencode_heartbeat",
+    state: "working",
+    display: { title: "OpenChamber", content: "正在执行子任务" },
+  }, now + 30).state, "done");
+
+  // Turn 2: the store monitor's own user row re-opens the conversation, so
+  // the second round's states must not be frozen at "done".
+  const secondRound = tracker.apply({
+    ...base,
+    event: "opencode_user",
+    state: "working",
+    display: { title: "OpenChamber", content: "正在思考" },
+  }, now + 40);
+  assert.equal(secondRound.state, "working");
+  const [working] = tracker.sessionStatuses("opencode", now + 40);
+  assert.equal(working.state, "working");
+  assert.equal(working.displayContent, "正在思考");
+
+  // The Kiro monitors re-open on their ask signal too: waiting for the user's
+  // answer is a live conversation, not a trailing event after a completion.
+  const kiro = { source: "kiro-cli", sessionId: "chat-1", sessionTitle: "Kiro Crew" };
+  tracker.apply({
+    ...kiro,
+    event: "kirocrew_turn_done",
+    state: "done",
+    display: { title: "Kiro Crew", content: "已完成" },
+  }, now + 50);
+  const asked = tracker.apply({
+    ...kiro,
+    event: "kirocrew_asking",
+    state: "waiting_user",
+    display: { title: "Kiro Crew", content: "等你回复" },
+  }, now + 60);
+  assert.equal(asked.state, "waiting_user");
+});
+
 test("SessionMetricsTracker retains token usage across usage-free lifecycle events", () => {
   const tracker = new SessionMetricsTracker();
   const first = tracker.apply({

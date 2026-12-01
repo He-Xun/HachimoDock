@@ -8,6 +8,12 @@
 // monitor, a recently changed file is judged by its last row alone (the file
 // may be rewritten), only the tail is read, and turns finished before the
 // monitor started are never replayed.
+//
+// Completion semantics (aligned with the official follow implementations):
+// one user Prompt is one round and the completion cue fires exactly once, at
+// the round's own end. Intermediate tool steps keep the in-progress state, and
+// repeat deliveries of the terminal row (a file rewrite, a second text row)
+// collapse into the one cue.
 
 const fs = require("node:fs");
 const os = require("node:os");
@@ -60,6 +66,10 @@ function rowToState(row) {
   }
 }
 
+function isTerminal(next) {
+  return Boolean(next) && (next.state === "done" || next.state === "error");
+}
+
 // The state carried by the last row that has one, read from the file tail.
 function lastRowState(filePath, size) {
   const start = Math.max(0, size - TAIL_BYTES);
@@ -110,13 +120,30 @@ function recentFiles(dir, now) {
 
 function startKiroCliMonitor({ onState, dir = sessionsDir(), now = () => Date.now() }) {
   // Per file: the size/mtime last looked at, so an unchanged file costs a stat.
-  // Files present at start are only recorded: old turns must not replay.
+  // Files present at start are only recorded: old turns must not replay. Each
+  // session keeps its own round state so concurrent chats do not flap between
+  // one another and each round completes exactly once.
   const seen = new Map();
-  let last = null; // { sessionId, state, event, content, sentAt }
-  let primed = false;
+  const tracks = new Map(); // sessionId -> { state, content, event, sentAt, roundDone }
+
+  function trackFor(sessionId) {
+    let track = tracks.get(sessionId);
+    if (!track) {
+      if (tracks.size >= MAX_FILES) {
+        tracks.delete(tracks.keys().next().value);
+      }
+      track = { state: "", content: "", event: "", sentAt: 0, roundDone: true };
+      tracks.set(sessionId, track);
+    }
+    return track;
+  }
 
   function emit(sessionId, next, t) {
-    last = { sessionId, ...next, sentAt: t };
+    const track = trackFor(sessionId);
+    track.state = next.state;
+    track.content = next.content;
+    track.event = next.event;
+    track.sentAt = t;
     onState({
       agent_id: "kiro-cli",
       state: next.state,
@@ -136,22 +163,45 @@ function startKiroCliMonitor({ onState, dir = sessionsDir(), now = () => Date.no
       const stamp = `${file.size}:${file.mtimeMs}`;
       if (seen.get(file.filePath) === stamp) continue;
       seen.set(file.filePath, stamp);
-      if (!primed) continue;
       let next;
       try {
         next = lastRowState(file.filePath, file.size);
       } catch {
         continue;
       }
+      const track = trackFor(file.sessionId);
+      if (!seen.get(`${file.filePath}:primed`)) {
+        seen.set(`${file.filePath}:primed`, true);
+        // First look at this file: a turn that finished before start is not
+        // replayed; a turn still running keeps going and completes once.
+        track.roundDone = isTerminal(next);
+        if (next && !isTerminal(next)) {
+          emit(file.sessionId, next, t);
+        }
+        continue;
+      }
       if (!next) continue;
-      const same = last && last.sessionId === file.sessionId
-        && last.state === next.state && last.content === next.content;
-      if (!same) emit(file.sessionId, next, t);
+      if (next.event === "kirocli_user") {
+        // A new user Prompt re-arms the round.
+        track.roundDone = false;
+      } else if (track.roundDone) {
+        // One completion cue per round: continuation rows and repeat terminal
+        // rows stay silent until the next user turn.
+        continue;
+      }
+      if (next.state !== track.state || next.content !== track.content) {
+        emit(file.sessionId, next, t);
+      }
+      if (isTerminal(next)) {
+        track.roundDone = true;
+      }
     }
-    primed = true;
-    // Keep a long turn fresh so the device does not age it out.
-    if (last && (last.state === "working" || last.state === "waiting_user") && t - last.sentAt >= REPORT_REFRESH_MS) {
-      emit(last.sessionId, { state: last.state, event: "kirocli_heartbeat", content: last.content }, t);
+    // Keep a long tool call fresh so the device does not age the turn out.
+    for (const [sessionId, track] of tracks) {
+      if (track.roundDone) continue;
+      if (track.state === "working" && t - track.sentAt >= REPORT_REFRESH_MS) {
+        emit(sessionId, { state: track.state, event: "kirocli_heartbeat", content: track.content }, t);
+      }
     }
   }
 
@@ -161,4 +211,4 @@ function startKiroCliMonitor({ onState, dir = sessionsDir(), now = () => Date.no
   return { stop() { clearInterval(timer); } };
 }
 
-module.exports = { lastRowState, rowToState, sessionsDir, startKiroCliMonitor, toolUseName };
+module.exports = { isTerminal, lastRowState, rowToState, sessionsDir, startKiroCliMonitor };
