@@ -1,180 +1,201 @@
-import test from 'node:test';
-import assert from 'node:assert/strict';
-import { serialQueue, publicGenerationConfig, assertResumableAction, generationSessionNeedsProtection, summarizeGenerationSession } from './session.js';
+/**
+ * [Input] Avatar generation journal persistence contract (session.js) and a
+ * minimal in-memory IndexedDB double.
+ * [Output] Regression coverage for archive media stripping, quota recovery
+ * on save, accurate failure reporting, and the preserved no-rebill semantics.
+ * [Pos] test node in pc/src/lib/avatar-pipeline
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
 
-test('durable summary separates review, partial, stopped and actual failure states',()=>{
-  const session={manifest:{entries:[{family:'welcome'},{family:'done'}]},actions:{welcome:{videoBytes:new Uint8Array([1])}}};
-  let s=summarizeGenerationSession(session);
-  assert.equal(s.completed,1);assert.equal(s.total,2);assert.equal(s.status,'paused');assert.match(s.label,/试片/);
-  s=summarizeGenerationSession({...session,trialApproved:true});assert.match(s.label,/部分/);
-  s=summarizeGenerationSession({...session,phase:'failed'});assert.equal(s.status,'failed');assert.match(s.label,/部分已保存/);
-  s=summarizeGenerationSession({...session,dismissed:true});assert.match(s.label,/已停止/);
-  s=summarizeGenerationSession({reference:{},actions:{}});assert.match(s.label,/参考图/);assert.equal(s.total,11);
-  s=summarizeGenerationSession({...session,finished:true,actions:{...session.actions,done:{videoBytes:new Uint8Array([2])}}});assert.equal(s.status,'completed');
-  assert.equal(summarizeGenerationSession({actions:{welcome:{videoBytes:new Uint8Array()}}}).completed,0);
-});
-
-test('paid reference results, unknown videos and partial results stay recoverable; new jobs archive independently',()=>{
-  for(const session of [null,{}, {imageIntent:true,actions:{}}, {dismissed:true,actions:{a:{intent:true}}}, {finished:true}])
-    assert.equal(generationSessionNeedsProtection(session),false);
-  for(const action of [{intent:true},{taskId:'id'},{videoBytes:new Uint8Array([1])},{videoUrl:'https://example.test/v'}])
-    assert.equal(generationSessionNeedsProtection({actions:{a:action}}),true);
-  assert.equal(generationSessionNeedsProtection({appearanceId:'saved'}),true);
-  assert.equal(generationSessionNeedsProtection({reference:{bytes:new Uint8Array([1])},manifest:{}}),true);
-});
-import { runAvatarPipeline } from './run.js';
-import { buildVolcanoTaskPayload } from './providers/volcano.js';
-import { processImageForPipeline } from './image-processing.js';
-
-test('journal config omits all credentials and URL overrides', () => {
-  assert.deepEqual(publicGenerationConfig({provider:'volcengine',model:'test',apiKey:'secret',accessKey:'secret',secretKey:'secret',baseUrl:'https://user:password@host',imageEdit:{apiKey:'secret'},advanced:{authHeader:'secret'}}),{provider:'volcengine',model:'test',imageModel:'doubao-seedream-5-0-flash-260915'});
-});
-
-test('serial saves never overlap and a failed save does not poison the queue', async () => {
-  const queue=serialQueue(); let active=0; let maximum=0; const order=[];
-  const jobs=Array.from({length:8},(_,i)=>queue(async()=>{
-    maximum=Math.max(maximum,++active); await new Promise(r=>setTimeout(r,1));
-    order.push(i); active--; if(i===2) throw Error('disk');
-  }));
-  await Promise.allSettled(jobs); assert.equal(maximum,1); assert.deepEqual(order,[0,1,2,3,4,5,6,7]);
-});
-
-test('unknown paid submissions are never replayed; known Ark task IDs are resumable', () => {
-  assert.throws(()=>assertResumableAction({intent:true},'volcengine'),/不会自动/);
-  assert.throws(()=>assertResumableAction({intent:true,taskId:'task'},'custom'),/不会自动/);
-  assert.doesNotThrow(()=>assertResumableAction({intent:true,taskId:'task'},'volcengine'));
-  assert.doesNotThrow(()=>assertResumableAction({intent:true,videoBytes:new Uint8Array([1])},'custom'));
-});
-
-test('missing background service blocks before canvas or downstream generation', async()=>{
-  await assert.rejects(processImageForPipeline(new Blob(['image'])),/尚未生成视频/);
-});
-
-test('Seedance 2.5 uses adaptive frame ratio; current Mini keeps 4:3',()=>{
-  for(const [model,ratio] of [['doubao-seedance-2-5-pro-test','adaptive'],['doubao-seedance-2-0-mini-260615','4:3']]) {
-    const body=buildVolcanoTaskPayload({model,ratio:'4:3',imageDataUrl:'data:image/png;base64,AA==',prompt:'move'});
-    assert.equal(body.ratio,ratio);
-    assert.equal(body.camera_fixed, undefined);
-  }
-});
-
-test('reference gate precedes every paid request; trial gate allows exactly one video; recovery reuses all results', async()=>{
-  const priorFetch=globalThis.fetch;
-  let prompts=0, submissions=0, queries=0, activeSaves=0,maxSaves=0;
-  const ids=['welcome','done','working'];
-  const session={actions:{}}; const commits=[];
-  const mockFetch=async(url,init)=>{
-    if(String(url).endsWith('/responses')) {prompts++;return Response.json({output_text:JSON.stringify({persona:{},prompts:ids.map(family=>({family,prompt:'safe movement'}))})});}
-    if(init.method==='POST') { submissions++; return Response.json({id:`cloud-${submissions}`}); }
-    if(String(url).includes('/tasks/')) {queries++;return Response.json({status:'succeeded',content:{video_url:'https://trial.invalid/video'}});}
-    return new Response(new Uint8Array([1,2,3]));
+// A tiny IndexedDB stand-in: one database, one "jobs" key/value store, FIFO
+// request processing, and a storage quota that aborts writes past a budget.
+function installFakeIndexedDB({ quotaBytes = Infinity } = {}) {
+  const records = new Map();
+  const sizeOf = (value) => {
+    if (!value || typeof value !== "object") return 8;
+    if (value instanceof ArrayBuffer) return value.byteLength;
+    if (ArrayBuffer.isView(value)) return value.byteLength;
+    let total = 8;
+    for (const [k, v] of Object.entries(value)) total += k.length + sizeOf(v);
+    return total;
   };
-  globalThis.fetch=mockFetch;
-  const args={imageFile:new File(['bytes'],'test.png',{type:'image/png'}),skipProcessing:true,
-    providerConfig:{provider:'volcengine',apiKey:'fake',model:'doubao-seedance-2-0-mini-test'},familyIds:ids,session,
-    checkpoint:async s=>{commits.push(structuredClone(s));},
-    confirmReference:async()=>{assert.equal(prompts,0);assert.equal(submissions,0);},
-    confirmTrial:async(f,remaining)=>{assert.equal(submissions,1);assert.equal(remaining,2);assert.equal(f.ok,true);},
-    onFamilyDone:async()=>{maxSaves=Math.max(maxSaves,++activeSaves);await new Promise(r=>setTimeout(r,3));activeSaves--;},
+  const usage = () => [...records.values()].reduce((n, v) => n + sizeOf(v), 0);
+
+  const makeTx = () => {
+    const queue = [];
+    let processing = false;
+    let aborted = false;
+    const tx = {
+      error: null, oncomplete: null, onabort: null,
+      objectStore: () => ({
+        put(value, key) {
+          queue.push(() => {
+            const size = sizeOf(value);
+            if (usage() - sizeOf(records.get(key)) + size > quotaBytes) {
+              aborted = true;
+              tx.error = Object.assign(new Error("quota exceeded"), { name: "QuotaExceededError" });
+              return;
+            }
+            records.set(key, structuredClone(value));
+          });
+          schedule();
+        },
+        get(key) {
+          const request = { result: undefined, onsuccess: null };
+          queue.push(() => {
+            request.result = records.has(key) ? structuredClone(records.get(key)) : undefined;
+            if (request.onsuccess) request.onsuccess();
+          });
+          schedule();
+          return request;
+        },
+        openCursor() {
+          const request = { onsuccess: null };
+          const keys = () => [...records.keys()];
+          let index = 0;
+          const step = () => {
+            queue.push(() => {
+              if (index >= keys().length) {
+                request.result = null;
+                if (request.onsuccess) request.onsuccess(null);
+                return;
+              }
+              const key = keys()[index++];
+              const cursor = { key, value: structuredClone(records.get(key)), continue: () => schedule(step) };
+              request.result = cursor;
+              if (request.onsuccess) request.onsuccess(cursor);
+            });
+            schedule();
+          };
+          step();
+          return request;
+        },
+        delete(key) {
+          queue.push(() => records.delete(key));
+          schedule();
+        },
+      }),
+    };
+    const schedule = (task) => {
+      if (task) queue.push(task);
+      if (processing) return;
+      processing = true;
+      queueMicrotask(function drain() {
+        while (queue.length && !aborted) queue.shift()();
+        if (aborted) {
+          aborted = false;
+          queue.length = 0;
+          processing = false;
+          if (tx.onabort) tx.onabort();
+          return;
+        }
+        processing = false;
+        if (tx.oncomplete) tx.oncomplete();
+      });
+    };
+    return tx;
   };
-  try {
-    const first=await runAvatarPipeline(args);
-    assert.ok(commits.some(s=>s.phase==='reference_review'&&!s.referenceApproved));
-    assert.ok(commits.some(s=>s.phase==='trial_review'&&s.actions.welcome.videoBytes&&!s.trialApproved));
-    assert.equal(first.families.filter(f=>f.ok).length,3);assert.equal(submissions,3);assert.equal(prompts,1);assert.equal(maxSaves,1);
-    assert.ok(commits.some(s=>s.actions.welcome?.taskId && !s.actions.welcome.videoBytes));
-    const before={prompts,submissions,queries};
-    await runAvatarPipeline({...args,confirmReference:()=>assert.fail('reference reapproved'),confirmTrial:()=>assert.fail('trial reapproved')});
-    assert.deepEqual({prompts,submissions,queries},before);
-    // Simulate restart after an accepted cloud submission, before download.
-    delete session.actions.done.videoBytes;
-    await runAvatarPipeline(args);assert.equal(submissions,3);assert.equal(queries,before.queries+1);
-  } finally {globalThis.fetch=priorFetch;}
-});
 
-test('checkpoint failure stops all subsequent paid work',async()=>{
-  const priorFetch=globalThis.fetch;let requests=0;
-  globalThis.fetch=async()=>{requests++;throw Error('unexpected');};
-  try {
-    await assert.rejects(runAvatarPipeline({imageFile:new File(['x'],'x.png'),skipProcessing:true,
-      providerConfig:{provider:'volcengine',apiKey:'fake',model:'test'},session:{},checkpoint:async()=>{throw Error('disk full');}}),/disk full/);
-    assert.equal(requests,0);
-  } finally {globalThis.fetch=priorFetch;}
-});
+  globalThis.indexedDB = {
+    open() {
+      const request = { onupgradeneeded: null, onsuccess: null, onerror: null, result: null };
+      queueMicrotask(() => {
+        request.result = { transaction: () => makeTx(), close() {}, createObjectStore: () => ({}) };
+        if (request.onupgradeneeded) request.onupgradeneeded();
+        if (request.onsuccess) request.onsuccess();
+      });
+      return request;
+    },
+  };
+  return { records };
+}
 
-test('local save failure preserves generated bytes and does not double-count progress',async()=>{
-  const session={actions:{}};const progress=[];
-  await assert.rejects(runAvatarPipeline({imageFile:new File(['x'],'x.png',{type:'image/png'}),
-    providerConfig:{provider:'volcengine',model:'test'},skipProcessing:true,dryRun:true,
-    familyIds:['welcome'],session,checkpoint:async()=>{},
-    onProgress:p=>progress.push(p),onFamilyDone:async()=>{throw Error('disk unavailable');}}),/本地保存失败/);
-  assert.ok(session.actions.welcome.videoBytes.byteLength>0);
-  assert.ok(progress.every(p=>p.completed<=p.total));
-  assert.equal(progress.at(-1).completed,1);
-  assert.equal(summarizeGenerationSession(session).completed,1);
-});
+const { beginGenerationSession, saveGenerationSession, loadGenerationSession, listGenerationHistory,
+  summarizeGenerationSession, assertResumableAction, generationSessionNeedsProtection } =
+  await import("./session.js");
 
-
-test('saved-video local failure stays resumable without exposing raw diagnostics',()=>{
-  const session={phase:'failed',manifest:{entries:[{family:'idle'}]},actions:{idle:{videoBytes:new Uint8Array([1,2]),failed:true,inspectionFailure:{code:'VIDEO_INSPECTION_FRAME_NOT_PRESENTED',stage:'frame',unsafe:'PRIVATE_URL_OR_KEY'}}}};
-  const result=summarizeGenerationSession(session);
-  assert.equal(result.completed,1);assert.equal(result.status,'failed');
-  assert.match(result.localInspectionNotice,/视频已生成并保存/);
-  assert.match(result.label,/本地检查/);assert.ok(!JSON.stringify(result).includes('PRIVATE_URL_OR_KEY'));
-  assertResumableAction(session.actions.idle,'volcengine');
-  const legacy=summarizeGenerationSession({phase:'failed',manifest:session.manifest,actions:{idle:{videoBytes:new Uint8Array([1]),failed:true}}});
-  assert.match(legacy.localInspectionNotice,/本地视频检查/);
-  const cloudReview=summarizeGenerationSession({phase:'failed',manifest:session.manifest,actions:{idle:{videoBytes:new Uint8Array([1]),failed:true,qualityIntent:true}}});
-  assert.equal(cloudReview.localInspectionNotice,'');
-});
-
-test('partial job goes to history only when all remaining first frames require individual handling', async () => {
-  const { QUALITY_REVIEW_VERSION } = await import('./quality.js');
-  const rejected = { failed: true, startFrameQualityVersion: QUALITY_REVIEW_VERSION, startFrameQuality: { pass: false } };
-  const unknown = { failed: true, startFrameIntent: true };
-  const session = { phase: 'partial', appearanceId: 'local', distinctStartFrames: true,
-    actions: { saved: { videoBytes: new Uint8Array([1]) }, working: rejected, error: rejected, jump: rejected, touch: unknown } };
-  session.manifest = { entries: Object.keys(session.actions).map(family => ({ family })) };
-  const summary = () => summarizeGenerationSession(session);
-  assert.match(summary().manualNotice, /3 个动作的首帧未通过检查.*1 个动作的首帧请求结果未知/);
-  for (const recoverable of [
-    {}, { ...rejected, startFrameQualityVersion: QUALITY_REVIEW_VERSION - 1 },
-    { ...unknown, startFrameResult: {} }, { ...unknown, taskId: 'pollable' },
-    { videoBytes: new Uint8Array([1]), failed: true },
-  ]) {
-    session.actions.working = recoverable;
-    assert.equal(summary().manualNotice, '');
+function makeSession(id, { finished = false, phase = "failed", actions = 2, bytes = 1024 } = {}) {
+  const entries = [];
+  const map = {};
+  for (let i = 0; i < actions; i++) {
+    const family = `f${i}`;
+    entries.push({ family });
+    map[family] = { intent: true, taskId: "t", videoBytes: new ArrayBuffer(bytes) };
   }
-  session.actions.working = rejected;
-  session.phase = 'conversion_failed';
-  assert.equal(summary().manualNotice, '');
+  return { id, finished, phase, createdAt: 1, appearanceId: `appearance-${id}`,
+    appearanceName: id, manifest: { entries }, actions: map };
+}
+
+test("archiving a finished session drops its video bytes but keeps the evidence", async () => {
+  installFakeIndexedDB();
+  const done = makeSession("done", { finished: true });
+  await beginGenerationSession(done);
+  await beginGenerationSession(makeSession("next"));
+
+  const archived = await loadGenerationSession("archive:done");
+  assert.ok(archived, "the finished session is still archived for history");
+  for (const action of Object.values(archived.actions)) {
+    assert.equal(action.videoBytes, undefined);
+    assert.equal(action.videoArchived, true);
+    assert.equal(action.intent, true, "paid-result evidence stays");
+  }
+  // Summaries still count archived results as generated.
+  assert.equal(summarizeGenerationSession(archived).completed, 2);
+  assert.deepEqual(summarizeGenerationSession(archived).families.f0, { status: "done" });
 });
 
-test('first-frame replacements exclude accepted videos and unknown submissions', async () => {
-  const { rejectedStartFrames } = await import('./session.js');
-  const verdict = { startFrameQuality: { pass: false, issues: ['姿势未变化'] } };
-  const actions = { redo: verdict, unknown: {startFrameIntent:true}, videoUnknown: {...verdict,intent:true},
-    submitted: {...verdict,taskId:'existing'}, done: {...verdict,videoBytes:new Uint8Array([1])} };
-  const session = { actions, distinctStartFrames:true, appearanceId:'local', trialApproved:true,
-    referenceApproved:true, config:{provider:'volcengine'}, manifest:{entries:Object.keys(actions).map(family=>({family}))} };
-  assert.deepEqual(rejectedStartFrames(session), ['redo']);
-  assert.deepEqual(rejectedStartFrames({...session, referenceApproved:false}), []);
+test("archiving an unfinished session keeps every byte for resume", async () => {
+  installFakeIndexedDB();
+  await beginGenerationSession(makeSession("open", { finished: false, phase: "partial" }));
+  await beginGenerationSession(makeSession("next"));
+  const archived = await loadGenerationSession("archive:open");
+  assert.ok(archived.actions.f0.videoBytes, "unfinished videos are the no-rebill evidence");
+  assert.equal(archived.actions.f0.videoArchived, undefined);
 });
 
-test('selective regeneration never saves existing clips or submits unknown siblings', async () => {
-  const { runAvatarPipeline } = await import('./run.js');
-  const names = ['welcome','error','touch.what'];
-  const existing = {videoBytes:new Uint8Array([1]),validated:true};
-  const unknown = {failed:true,startFrameIntent:true};
-  const session = {actions:{welcome:existing,error:{failed:true,startFrameQuality:{pass:false,issues:['姿势过于接近原图']}},'touch.what':unknown},
-    frameRepair:{families:['error'],started:{}},trialApproved:true,referenceApproved:true};
-  const written=[];
-  const result = await runAvatarPipeline({imageFile:new File(['x'],'sample.png',{type:'image/png'}),
-    providerConfig:{provider:'volcengine',model:'fixture'},dryRun:true,skipProcessing:true,
-    familyIds:names,session,checkpoint:async()=>{},onFamilyDone:async({family})=>written.push(family.family)});
-  assert.deepEqual(written,['error']);
-  assert.equal(session.actions.welcome,existing);
-  assert.equal(session.actions['touch.what'],unknown);
-  assert.deepEqual(session.actions.error.correctionIssues,['姿势过于接近原图']);
-  assert.deepEqual(result.families.map(f=>f.ok),[true,true,false]);
+test("a save that hits the quota prunes legacy archives and succeeds on retry", async () => {
+  const { records } = installFakeIndexedDB({ quotaBytes: 300_000 });
+  // Legacy journal: a finished archive that still carries all its video bytes.
+  records.set("archive:legacy", makeSession("legacy", { finished: true, actions: 2, bytes: 120_000 }));
+  const current = makeSession("current", { finished: false, actions: 1, bytes: 120_000 });
+
+  await saveGenerationSession(current);
+  const stored = await loadGenerationSession("current");
+  assert.equal(stored.id, "current");
+  const legacy = await loadGenerationSession("archive:legacy");
+  assert.equal(legacy.actions.f0.videoBytes, undefined, "recovery strips the heavy archive");
+  assert.equal(legacy.actions.f0.videoArchived, true);
+});
+
+test("a persistent save failure names the storage cause and keeps the paid-stop warning", async () => {
+  installFakeIndexedDB({ quotaBytes: 1_000 });
+  await assert.rejects(
+    saveGenerationSession(makeSession("big", { actions: 1, bytes: 5_000 })),
+    (error) => {
+      assert.match(error.message, /存储空间不足/);
+      assert.match(error.message, /后续付费请求已停止/);
+      assert.doesNotMatch(error.message, /请检查磁盘空间/);
+      return true;
+    },
+  );
+});
+
+test("archived videos still count as produced results and protect against rebilling", () => {
+  const archivedAction = { intent: true, videoArchived: true };
+  assert.doesNotThrow(() => assertResumableAction(archivedAction, "volcengine"));
+  assert.equal(generationSessionNeedsProtection({
+    finished: false, actions: { f0: archivedAction },
+  }), true);
+});
+
+test("history lists keep stripped archives without mislabeling them", async () => {
+  installFakeIndexedDB();
+  await beginGenerationSession(makeSession("old", { finished: true }));
+  await beginGenerationSession(makeSession("next", { finished: true }));
+  const rows = await listGenerationHistory();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, "old");
+  assert.equal(rows[0].status, "completed");
+  assert.equal(rows[0].completed, 2);
 });

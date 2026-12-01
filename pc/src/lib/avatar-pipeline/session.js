@@ -5,10 +5,36 @@ import { CUSTOM_GENERATION_FAMILIES } from "./families.js";
 import { QUALITY_REVIEW_VERSION } from "./quality.js";
 import { DEFAULT_VOLCANO_IMAGE_MODEL } from "./providers/volcano-image.js";
 
+// Whether an action still carries a generated video. `videoArchived` marks a
+// finished action whose bytes were dropped from the journal to stay within the
+// browser storage quota; the result existed, so it counts as produced.
+function hasVideo(action) {
+  return Boolean(action && (action.videoBytes?.byteLength > 0 || action.videoArchived === true));
+}
+
+// Finished sessions keep their journal entry for history, but their video bytes
+// only consume quota after the appearance is already saved elsewhere. An
+// unfinished session keeps every byte: those bytes are the evidence of paid
+// results and the only way to resume without re-billing.
+function stripFinishedMedia(session) {
+  if (!session || !session.finished || session.phase === "converting" || session.phase === "conversion_failed") return null;
+  const heavy = Object.values(session.actions || {}).some((a) => a && (a.videoBytes?.byteLength > 0 || a.videoUrl));
+  if (!heavy) return null;
+  const stripped = structuredClone(session);
+  for (const action of Object.values(stripped.actions || {})) {
+    if (action && (action.videoBytes?.byteLength > 0 || action.videoUrl)) {
+      delete action.videoBytes;
+      delete action.videoUrl;
+      action.videoArchived = true;
+    }
+  }
+  return stripped;
+}
+
 // Reconstruct display state from durable evidence, never from an absent UI progress object.
 // No raw provider errors, titles, URLs or media are exposed by this summary.
 export function localVideoInspectionNotice(session) {
-  const failed=Object.values(session?.actions||{}).some(action=>action?.videoBytes?.byteLength>0 && (
+  const failed=Object.values(session?.actions||{}).some(action=>hasVideo(action) && (
     action.inspectionFailure || (action.failed && !action.inspection && !action.validated && !action.qualityIntent)));
   return failed ? "视频已生成并保存，本地视频检查未通过。恢复将复用已有视频，不会重新生成该片段。" : "";
 }
@@ -19,7 +45,7 @@ export function rejectedStartFrames(session) {
   return (session.manifest?.entries || []).map(entry => entry.family).filter(id => {
     const action = session.actions?.[id];
     return action?.startFrameQuality?.pass === false && !action.startFrameApproved &&
-      !action.videoBytes?.byteLength && !action.taskId && !action.intent;
+      !hasVideo(action) && !action.taskId && !action.intent;
   });
 }
 
@@ -29,8 +55,8 @@ function manualActionNotice(session, ids, actions) {
   let rejected = 0, unknown = 0;
   for (const id of ids) {
     const action = actions[id];
-    if (action?.videoBytes?.byteLength && !action.failed) continue;
-    if (!action?.failed || action.deferred || action.videoBytes?.byteLength || action.taskId) return "";
+    if (hasVideo(action) && !action.failed) continue;
+    if (!action?.failed || action.deferred || hasVideo(action) || action.taskId) return "";
     if (!action.startFrameApproved && action.startFrameQuality?.pass === false &&
         action.startFrameQualityVersion === QUALITY_REVIEW_VERSION) rejected++;
     else if (action.startFrameIntent && !action.startFrameResult && !action.startFrameRaw && !action.startFrame) unknown++;
@@ -45,8 +71,8 @@ function manualActionNotice(session, ids, actions) {
 export function summarizeGenerationSession(session) {
   const ids = session.manifest?.entries?.map(e => e.family) || CUSTOM_GENERATION_FAMILIES.map(e => e.family);
   const actions = session.actions || {};
-  const completed = ids.filter(id => actions[id]?.videoBytes?.byteLength > 0).length;
-  const failed = ids.filter(id => actions[id]?.failed && !actions[id]?.videoBytes?.byteLength).length;
+  const completed = ids.filter(id => hasVideo(actions[id])).length;
+  const failed = ids.filter(id => actions[id]?.failed && !hasVideo(actions[id])).length;
   const total = ids.length;
   let status = "paused", label = "任务尚未完成";
   if (session.finished && completed === total) { status = "completed"; label = "生成完成"; }
@@ -57,7 +83,7 @@ export function summarizeGenerationSession(session) {
   else if (completed > 0 && !session.trialApproved) label = "试片已保存，等待确认";
   else if (session.reference && !session.referenceApproved) label = "参考图已准备，等待确认";
   else if (completed > 0) label = "部分已保存，可继续";
-  const families = Object.fromEntries(ids.map(id => [id, { status: actions[id]?.videoBytes?.byteLength > 0 ? "done" : actions[id]?.failed ? "failed" : actions[id]?.taskId ? "polling" : "pending" }]));
+  const families = Object.fromEntries(ids.map(id => [id, { status: hasVideo(actions[id]) ? "done" : actions[id]?.failed ? "failed" : actions[id]?.taskId ? "polling" : "pending" }]));
   const localInspectionNotice=localVideoInspectionNotice(session);
   if(status==="failed" && localInspectionNotice)label="视频已保存，本地检查未通过";
   const manualNotice = manualActionNotice(session, ids, actions);
@@ -70,7 +96,7 @@ export function canAutoResume(session) {
   if(['failed','conversion_failed'].includes(session.phase))return false;
   if(session.imageIntent&&!session.reference&&!session.imageResult || session.thinkingIntent&&!session.manifest || session.referenceQualityIntent&&!session.referenceQuality)return false;
   if(session.referenceQuality?.pass===false)return false;
-  return !Object.values(session.actions||{}).some(a=>a.failed || a.quality?.pass===false || a.qualityIntent&&!a.quality || a.intent&&!a.taskId&&!a.videoBytes
+  return !Object.values(session.actions||{}).some(a=>a.failed || a.quality?.pass===false || a.qualityIntent&&!a.quality || a.intent&&!a.taskId&&!hasVideo(a)
     || a.startFrameIntent&&!a.startFrameRaw&&!a.startFrameResult || a.startFrameQuality?.pass===false || a.startFrameQualityIntent&&!a.startFrameQuality);
 }
 export function serialQueue() {
@@ -103,7 +129,7 @@ export function resumeGenerationImageEdit(session, current = {}) {
 }
 
 export function assertResumableAction(action, provider) {
-  if (action?.videoBytes) return;
+  if (hasVideo(action)) return;
   if (action?.taskId && provider === "volcengine") return;
   if (action?.intent) throw new Error("此动作曾提交，但无法确认云端结果；不会自动重复收费。请先在服务控制台核对，再决定单独重做。");
 }
@@ -114,7 +140,7 @@ export function generationSessionNeedsProtection(session) {
   if (!session || session.finished || session.dismissed) return false;
   if (session.appearanceId || session.reference || session.imageResult) return true;
   return Object.values(session.actions || {}).some(action =>
-    action && (action.intent || action.taskId || action.videoBytes || action.videoUrl || action.startFrameResult));
+    action && (action.intent || action.taskId || hasVideo(action) || action.videoUrl || action.startFrameResult));
 }
 
 async function database() {
@@ -168,15 +194,61 @@ export async function listGenerationHistory() {
   } finally { db.close(); }
 }
 
+// One recovery pass over the journal: older versions archived finished
+// sessions with every video byte attached, which eventually exhausts the
+// origin storage quota and then permanently fails every later save. Drop the
+// bytes of finished archives (the appearance is already saved) and keep their
+// metadata so history and summaries stay intact.
+function pruneJournal(db) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("jobs", "readwrite");
+    const store = tx.objectStore("jobs");
+    const cursor = store.openCursor();
+    cursor.onsuccess = () => {
+      const entry = cursor.result;
+      if (!entry) return;
+      if (String(entry.key).startsWith("archive:")) {
+        const stripped = stripFinishedMedia(entry.value);
+        if (stripped) store.put(stripped, entry.key);
+      }
+      entry.continue();
+    };
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(new Error("清理旧任务记录失败"));
+  });
+}
+
+// Write the journal once, and once more after pruning old archives if the
+// browser refused the write (typically a storage quota abort). A second
+// failure names the real cause instead of guessing at disk space, and still
+// stops before any further paid request.
+async function journalWithRecovery(write, failureMessage) {
+  try {
+    return await write();
+  } catch (error) {
+    const db = await database().catch(() => null);
+    if (db) {
+      try { await pruneJournal(db); } catch { /* keep the original failure */ }
+      finally { db.close(); }
+    }
+    try {
+      return await write();
+    } catch {
+      const cause = error?.cause?.name || error?.name || "";
+      throw new Error(failureMessage + (cause ? `（${cause}）` : ""));
+    }
+  }
+}
+
 export async function saveGenerationSession(session) {
   const db = await database();
   try {
-    await new Promise((resolve, reject) => {
+    await journalWithRecovery(() => new Promise((resolve, reject) => {
       const tx = db.transaction("jobs", "readwrite");
       tx.objectStore("jobs").put(structuredClone(session), "current");
       tx.oncomplete = resolve;
-      tx.onabort = () => reject(new Error("保存生成任务失败，后续付费请求已停止；请检查磁盘空间。"));
-    });
+      tx.onabort = () => reject(Object.assign(new Error("tx"), { cause: tx.error }));
+    }), "保存生成任务失败，后续付费请求已停止：本地存储空间不足，自动清理旧任务记录后仍无法保存；请重启应用后重试。");
   } finally { db.close(); }
 }
 
@@ -185,19 +257,20 @@ export async function saveGenerationSession(session) {
 export async function beginGenerationSession(session) {
   const db = await database();
   try {
-    await new Promise((resolve, reject) => {
+    await journalWithRecovery(() => new Promise((resolve, reject) => {
       const tx = db.transaction("jobs", "readwrite");
       const store = tx.objectStore("jobs");
       const request = store.get("current");
       request.onsuccess = () => {
         const previous = request.result;
         if (previous && previous.id !== session.id) {
-          store.put(previous, `archive:${previous.id || crypto.randomUUID()}`);
+          // A finished session is history from here on: its videos can go.
+          store.put(stripFinishedMedia(previous) || previous, `archive:${previous.id || crypto.randomUUID()}`);
         }
         store.put(structuredClone(session), "current");
       };
       tx.oncomplete = resolve;
-      tx.onabort = () => reject(new Error("无法保留上一任务记录，新任务尚未提交。"));
-    });
+      tx.onabort = () => reject(Object.assign(new Error("tx"), { cause: tx.error }));
+    }), "无法保留上一任务记录，新任务尚未提交：本地存储空间不足，自动清理旧任务记录后仍无法保存；请重启应用后重试。");
   } finally { db.close(); }
 }
