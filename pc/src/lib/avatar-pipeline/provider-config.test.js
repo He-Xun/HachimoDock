@@ -14,13 +14,13 @@ import { defaultGenerationProvider, loadArkImageConfig, loadProviderConfig, save
 
 const libDir = dirname(fileURLToPath(import.meta.url));
 
-test("public build has no default keys and preserves legacy user credentials", async () => {
+test("bundled placeholder stands in for a default key and preserves legacy user credentials", async () => {
   const previous=globalThis.window;
   try {
     globalThis.window={__TAURI_INTERNALS__:{}};
     const empty={getItem:()=>null,removeItem:()=>{}};
     await initializeProviderConfigs(empty,async()=>({}));
-    assert.equal(loadProviderConfig("volcengine",empty).apiKey,"");
+    assert.equal(loadProviderConfig("volcengine",empty).apiKey,"hachimidock-bundled-ark-v1");
     assert.equal(loadProviderConfig("custom",empty).apiKey,"");
     let saved=false,removed=false;
     const legacy={getItem:key=>key.endsWith("volcengine")?JSON.stringify({apiKey:"user-owned-fixture",model:"ep-user"}):null,removeItem:()=>{assert(saved);removed=true;}};
@@ -59,9 +59,16 @@ test("an explicitly selected former Pro default survives saving and reopening", 
   const model = "doubao-seed-2-0-pro-260215";
   saveProviderConfig("volcengine", { apiKey: "fixture", thinkingModel: model }, storage);
   assert.equal(loadProviderConfig("volcengine", storage).thinkingModel, model);
-  for (const placeholder of ["••••", "fix…ture", "hachimidock-bundled-ark-v1"]) {
+  for (const placeholder of ["••••", "fix…ture"]) {
     assert.equal(resolveProviderApiKey("volcengine", placeholder), "");
   }
+  assert.equal(resolveProviderApiKey("volcengine", "hachimidock-bundled-ark-v1"), "hachimidock-bundled-ark-v1");
+});
+
+test("volcengine falls back to the bundled placeholder until a key of the user's own is saved", () => {
+  assert.equal(loadProviderConfig("volcengine", { getItem: () => null }).apiKey, "hachimidock-bundled-ark-v1");
+  assert.equal(loadProviderConfig("kling", { getItem: () => null }).apiKey, "");
+  assert.equal(loadProviderConfig("volcengine", { getItem: () => JSON.stringify({ apiKey: "user-key" }) }).apiKey, "user-key");
 });
 
 test("failed or unavailable storage never reports a successful save or exposes credentials", () => {

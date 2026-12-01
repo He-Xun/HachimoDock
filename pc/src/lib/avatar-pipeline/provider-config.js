@@ -14,6 +14,10 @@ import {
 import { DEFAULT_VOLCANO_IMAGE_MODEL } from "./providers/volcano-image.js";
 
 export const STORAGE_KEY_PREFIX = "claw-pet.video-gen-config.";
+// The bundled-key marker: a build compiled with the bundled service key
+// resolves this placeholder natively; a public build rejects it and asks for
+// user credentials. It is a marker, not a secret.
+export const BUNDLED_ARK_KEY = "hachimidock-bundled-ark-v1";
 export const DEFAULT_PROVIDER_ID = "volcengine";
 export const VOLCENGINE_BASE_URL = DEFAULT_VOLCANO_BASE_URL;
 export const VOLCENGINE_THINKING_MODEL = DEFAULT_THINKING_MODEL;
@@ -117,7 +121,10 @@ export function resolveProviderApiKey(
   providerId,
   savedApiKey,
 ) {
-  if (typeof savedApiKey === "string" && savedApiKey.trim() && savedApiKey.trim() !== "hachimidock-bundled-ark-v1"
+  // The bundled placeholder passes through as a usable marker (the desktop
+  // side resolves it to the build's bundled key). Masked round-trips ("••••",
+  // "…") are display values, never keys.
+  if (typeof savedApiKey === "string" && savedApiKey.trim()
       && savedApiKey.trim() !== "••••" && !savedApiKey.includes("…")) return savedApiKey.trim();
   return "";
 }
@@ -140,7 +147,11 @@ export function loadProviderConfig(providerId = DEFAULT_PROVIDER_ID, storage = d
   const saved = parseStoredProviderConfig(provider.id, storage) || {};
   const isVolcengine = provider.id === "volcengine";
   const isKling = provider.id === "kling";
-  const apiKey = resolveProviderApiKey(provider.id, saved.apiKey);
+  const savedApiKey = typeof saved.apiKey === "string" ? saved.apiKey.trim() : "";
+  let apiKey = resolveProviderApiKey(provider.id, savedApiKey);
+  // Until the user configures a key of their own, Volcengine uses the bundled
+  // placeholder, which a bundled-key build resolves to its shipped key.
+  if (isVolcengine && !apiKey && !savedApiKey) apiKey = BUNDLED_ARK_KEY;
   const hasSavedFastGeneration = typeof saved.fastGeneration === "boolean";
   const savedModel = typeof saved.model === "string" ? saved.model : "";
 
@@ -171,7 +182,10 @@ export function loadProviderConfig(providerId = DEFAULT_PROVIDER_ID, storage = d
 }
 
 export function defaultGenerationProvider(storage = defaultStorage()) {
-  return !loadProviderConfig(DEFAULT_PROVIDER_ID, storage).apiKey && loadProviderConfig("kling", storage).apiKey
+  // The bundled placeholder does not count as a user choice: with only a
+  // Kling key saved, new avatars default to Kling.
+  const arkKey = resolveProviderApiKey(DEFAULT_PROVIDER_ID, parseStoredProviderConfig(DEFAULT_PROVIDER_ID, storage)?.apiKey);
+  return !arkKey && loadProviderConfig("kling", storage).apiKey
     ? "kling"
     : DEFAULT_PROVIDER_ID;
 }
