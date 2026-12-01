@@ -139,11 +139,14 @@ export default function AppearanceCommunity({tab, settings, refreshLocal, localI
       const inLibrary = added.includes(libraryId) || localItems.some(local => local.id === libraryId);
       const published = item.status === "published";
       const playing = preview?.id === item.id;
+      // Own unpublished submissions still carry their cover and clips; show the
+      // media block for them too instead of a bare text card.
+      const hasMedia = Boolean(item.cover) || Boolean(item.families?.length);
       return <article className="pet-community-card" key={libraryId}>
-        {published && <div className="pet-media-frame">
+        {hasMedia && <div className="pet-media-frame">
           {playing
             ? <video key={preview.hash} controls autoPlay muted playsInline src={mediaUrl(preview.hash)}/>
-            : <img src={mediaUrl(item.cover)} alt={item.name + "封面"} loading="lazy"/>}
+            : item.cover && <img src={mediaUrl(item.cover)} alt={item.name + "封面"} loading="lazy"/>}
           {!playing && item.families?.length > 0 &&
             <button type="button" className="pet-media-preview" onClick={() => setPreview({id:item.id, hash:item.families[0].video})}>
               <Play size={12} fill="currentColor"/>预览动作
