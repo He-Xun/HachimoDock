@@ -8,6 +8,8 @@ import { importVoice, shareVoice } from "./community-appearance-voice.js";
 
 export const appearanceRequest = (action, fields = {}) => invoke("community_request", { input: { action, ...fields } });
 const fs = { baseDir: BaseDirectory.AppLocalData };
+/** Read a relative app-local asset as raw bytes (community submission media fallback). */
+export const readLocalBytes = (path) => readFile(path, fs);
 const known = new Set(FAMILIES.map(row => row.family));
 const hashPattern = /^[a-f0-9]{64}$/;
 export function mediaUrl(hash) {
@@ -61,6 +63,9 @@ export async function publishAppearance(row, author, preparedCover, settings, pr
   const actions = row.families.filter(f => f.ok && f.videoPath && known.has(f.family));
   if (!actions.length) throw new Error("请先为形象添加一个可播放的动作");
   progress("正在上传封面");
+  // Cache the exact uploaded cover so the owner's pending submission can render it
+  // even while the shared media endpoint still hides unreviewed assets.
+  try { await writeFile(`custom-appearances/${row.id}/cover.jpg`, preparedCover, fs); } catch { /* cache only */ }
   const cover = await upload("cover", preparedCover);
   const families = [];
   for (const f of actions) {

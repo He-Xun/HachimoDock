@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { appearanceRequest, coverBytes, getAppearanceDownloads, subscribeAppearanceDownloads, installAppearance, mediaUrl, publishAppearance } from "./lib/community-appearance.js";
+import { appearanceRequest, coverBytes, getAppearanceDownloads, subscribeAppearanceDownloads, installAppearance, mediaUrl, publishAppearance, readLocalBytes } from "./lib/community-appearance.js";
+import { resolveSubmissionMedia } from "./lib/community-submission-media.js";
 import { shareVoice, importVoice } from "./lib/community-appearance-voice.js";
 import { appearanceStateLabel } from "./lib/appearance-state-label.js";
 import { Bookmark, Check, Film, ImagePlus, Plus, Play, X } from "lucide-react";
@@ -7,6 +8,12 @@ import { useDialogFocus } from "./component-center/use-dialog-focus.js";
 
 const statusLabels = {pending:"待审核", published:"已上架", rejected:"已驳回", unlisted:"已下架", superseded:"历史版本"};
 const message = error => error?.message || String(error);
+
+function releaseSubmissionMedia(media) {
+  if (!media) return;
+  if (media.cover) URL.revokeObjectURL(media.cover);
+  for (const url of Object.values(media.clips || {})) URL.revokeObjectURL(url);
+}
 
 export function PublishAppearance({ row, settings, onClose, onSubmitted }) {
   const [author,setAuthor] = useState(() => localStorage.getItem("appearance-community-author") || "");
@@ -101,7 +108,7 @@ function Persona({value}) {
     .map(([key,label])=>value?.[key] && <React.Fragment key={key}><dt>{label}</dt><dd>{value[key]}</dd></React.Fragment>)}</dl>;
 }
 
-function CommunityMedia({ hash, playing, ownerPreview, name }) {
+function CommunityMedia({ hash, playing, ownerPreview, name, localSrc }) {
   const [privateMedia, setPrivateMedia] = useState(null);
   const [attempt, setAttempt] = useState(0);
   const placeholder = useRef(null);
@@ -115,7 +122,7 @@ function CommunityMedia({ hash, playing, ownerPreview, name }) {
     return () => observer.disconnect();
   }, [ownerPreview]);
   useEffect(() => {
-    if (!ownerPreview || !visible) return;
+    if (!ownerPreview || localSrc || !visible) return;
     let active = true, url;
     appearanceRequest("appearanceOwnerPreview", { id: hash }).then(encoded => {
       if (!active) return;
@@ -124,10 +131,13 @@ function CommunityMedia({ hash, playing, ownerPreview, name }) {
       setPrivateMedia({ url });
     }).catch(error => { if (active) setPrivateMedia({ error: message(error) }); });
     return () => { active = false; if (url) URL.revokeObjectURL(url); };
-  }, [hash, playing, ownerPreview, visible, attempt]);
-  if (ownerPreview && privateMedia?.error) return <button type="button" className="pet-media-status"
+  }, [hash, playing, ownerPreview, visible, attempt, localSrc]);
+  if (ownerPreview && !localSrc && privateMedia?.error) return <button type="button" className="pet-media-status"
     title={privateMedia.error} onClick={() => { setPrivateMedia(null); setAttempt(n => n + 1); }}>预览读取失败，重试</button>;
-  const src = ownerPreview ? privateMedia?.url : mediaUrl(hash);
+  // Pending submissions prefer the hash-matched local media (the shared media
+  // endpoint 404s until review clears); the owner preview and shared URLs stay
+  // the fallback whenever local resolution found nothing.
+  const src = localSrc || (ownerPreview ? privateMedia?.url : mediaUrl(hash));
   if (!src) return <span ref={placeholder} className="pet-media-status" role="status">正在读取预览…</span>;
   return playing ? <video controls autoPlay muted playsInline src={src}/> : <img src={src} alt={name + "封面"} loading="lazy"/>;
 }
@@ -154,6 +164,30 @@ export default function AppearanceCommunity({tab, settings, refreshLocal, localI
   const [notice,setNotice] = useState("");
   const [busy,setBusy] = useState("");
   const [preview,setPreview] = useState(null);
+  const [submissionMedia,setSubmissionMedia] = useState({});
+  // Shared /appearances/media/ URLs only serve published submissions, so an owner's
+  // pending card would show a broken image. Resolve those cards to the local files
+  // (content-hash matched to the uploaded clips) and revoke the blob URLs on change.
+  useEffect(() => {
+    let live = true;
+    const opened = [];
+    const pending = (list?.items || []).filter(item => item.status !== "published" && (item.cover || item.families?.length));
+    if (!pending.length) { setSubmissionMedia({}); return; }
+    Promise.all(pending.map(async item => [item.id + "-v" + item.version, await resolveSubmissionMedia(item, localItems, readLocalBytes)]))
+      .then(entries => {
+        const openedNow = entries.map(([, media]) => media).filter(Boolean);
+        if (!live) { openedNow.forEach(releaseSubmissionMedia); return; }
+        const next = {};
+        for (const [key, media] of entries) if (media) next[key] = media;
+        opened.push(...openedNow);
+        setSubmissionMedia(next);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+      opened.forEach(releaseSubmissionMedia);
+    };
+  }, [list, localItems]);
   useEffect(()=>{
     let active = true;
     setList(null); setError(""); setPreview(null);
@@ -194,9 +228,11 @@ export default function AppearanceCommunity({tab, settings, refreshLocal, localI
       const hash = playing ? preview.hash : item.cover;
       const intro = item.description?.trim() || item.persona?.intro?.trim();
       const description = [intro, item.reason?.trim()].filter(Boolean).join("\n");
+      const localMedia = submissionMedia[libraryId];
       return <article className="pet-community-card" key={libraryId}>
-        {(published || ownerPreview) && (mediaUrl(item.cover) || clips.length > 0) && <div className="pet-media-frame">
-          {mediaUrl(hash) && <CommunityMedia key={hash} hash={hash} playing={playing} ownerPreview={ownerPreview} name={item.name}/>}
+        {(published || ownerPreview || localMedia) && (mediaUrl(item.cover) || clips.length > 0) && <div className="pet-media-frame">
+          {mediaUrl(hash) && <CommunityMedia key={hash} hash={hash} playing={playing} ownerPreview={ownerPreview} name={item.name}
+            localSrc={playing ? localMedia?.clips?.[preview.hash] : localMedia?.cover}/>}
           {!playing && clips.length > 0 &&
             <button type="button" className="pet-media-preview" onClick={() => setPreview({id:libraryId, hash:clips[0].video})}>
               <Play size={12} fill="currentColor"/>预览动作
