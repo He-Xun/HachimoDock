@@ -119,6 +119,7 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
     : loading ? "正在读取合成服务…" : PREVIEW_UNAVAILABLE_HINT);
   const [errors, setErrors] = useState({});
   const [saving, setSaving] = useState(false);
+  const [savedOnce, setSavedOnce] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [previewing, setPreviewing] = useState(false);
   const previewOwner = useRef(null);
@@ -197,7 +198,11 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
   }, [appearance?.description, appearance?.name, isBuiltin]);
 
   const handleSave = useCallback(async () => {
-    if (saving || !volumeReady) return;
+    if (saving) return;
+    if (!volumeReady) {
+      setSaveError("全局音量尚未就绪，请稍候再保存。");
+      return;
+    }
     const nextErrors = validatePersonaVoice(form);
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
@@ -215,6 +220,7 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
       const saved = await savePersonaVoice(appearance.id, form);
       personaSaved = true;
       setSavedForm(form);
+      setSavedOnce(true);
       await onSaved?.(saved);
     } catch (err) {
       console.error(err);
@@ -248,11 +254,15 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
     }
   }, [form, onPreview, previewAvailable, volumeReady]);
 
-  const closeAllowed = !required && !saving;
+  // A required (post-creation) step blocks closing until its first successful
+  // save, but once saved it must stay escapable: a downstream failure (for
+  // example the generation queue being busy) would otherwise trap the user in
+  // a dialog that can neither continue nor close.
+  const closeAllowed = (!required || savedOnce) && !saving;
   useExitProtection(saving ? "人设与声音正在保存" : JSON.stringify(form) !== JSON.stringify(savedForm)
     ? "人设与声音有未保存的修改" : "");
   const requestClose = useCallback(async () => {
-    if (required || saving || confirmingClose) return;
+    if ((required && !savedOnce) || saving || confirmingClose) return;
     if (JSON.stringify(form) !== JSON.stringify(savedForm)) {
       setConfirmingClose(true);
       try {
@@ -284,7 +294,7 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
                 : "设置它的名字、性格和声音，让它在「实时对话」中按你喜欢的方式聊天。"}
             </div>
           </div>
-          {!required && (
+          {(!required || savedOnce) && (
             <button className="icon-btn" type="button" onClick={requestClose} disabled={saving || confirmingClose} aria-label="关闭">
               <X size={16} />
             </button>
@@ -502,12 +512,12 @@ export default function PersonaVoiceModal({ appearance, required = false, onClos
             {isBuiltin ? "恢复出厂人设" : "恢复默认"}
           </button>
           <div className="persona-voice-modal__footer-actions">
-            {!required && (
+            {(!required || savedOnce) && (
               <button type="button" className="btn-secondary" onClick={requestClose} disabled={saving || confirmingClose}>
                 取消
               </button>
             )}
-            <button type="button" className="btn-primary" onClick={handleSave} disabled={saving || !volumeReady}>
+            <button type="button" className="btn-primary" onClick={handleSave} disabled={saving}>
               {saving ? <Loader size={14} className="spin" /> : <Save size={14} />} {required ? "保存并继续" : "保存"}
             </button>
           </div>

@@ -1,8 +1,9 @@
 /**
  * [Input] PersonaVoiceModal source and shared stylesheet.
  * [Output] Static coverage for the 人设与声音 modal: persona fields with templates, provider-scoped
- *          voice picker with cloned-speaker override, validation, required (post-creation) mode,
- *          factory reset for the built-in Terrier, and the preview gate.
+ *          voice picker with cloned-speaker override, validation, required (post-creation) mode
+ *          that stays escapable after its first save, factory reset for the built-in Terrier,
+ *          and the preview gate.
  * [Pos] test node in ref/src
  * [Sync] If this file changes, update `ref/src/.folder.md`.
  */
@@ -33,11 +34,18 @@ test("Doubao retains the catalog, clone, speed and shared volume controls", () =
   assert.match(source, /updateVoice\("volume"/);
 });
 
-test("required mode blocks closing until saved and validation gates the save", () => {
-  assert.match(source, /const closeAllowed = !required && !saving/);
+test("required mode blocks closing until the first save and stays escapable after", () => {
+  assert.match(source, /const closeAllowed = \(!required \|\| savedOnce\) && !saving/);
+  assert.match(source, /setSavedOnce\(true\)/);
+  assert.match(source, /if \(\(required && !savedOnce\) \|\| saving \|\| confirmingClose\) return;/);
   assert.match(source, /validatePersonaVoice\(form\)/);
   assert.match(source, /savePersonaVoice\(appearance\.id, form\)/);
   assert.match(source, /保存并继续/);
+});
+
+test("a save without the volume runtime reports why instead of doing nothing", () => {
+  assert.match(source, /全局音量尚未就绪，请稍候再保存。/);
+  assert.doesNotMatch(source, /if \(saving \|\| !volumeReady\) return;/);
 });
 
 test("built-in Terrier can restore its factory persona and preview stays gated on the voice runtime", () => {
