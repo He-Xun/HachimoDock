@@ -17328,7 +17328,9 @@ mod tests {
                 "doubao-work".to_string(),
                 "hermes".to_string(),
                 "kiro".to_string(),
+                "kiro-cli".to_string(),
                 "mimocode".to_string(),
+                "openchamber".to_string(),
                 "openclaw".to_string(),
                 "trae".to_string(),
                 "workbuddy".to_string()

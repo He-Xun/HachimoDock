@@ -254,6 +254,9 @@ mod tests {
     fn existing_token_stays_private_and_can_be_removed() {
         let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let dir = tempfile::tempdir().unwrap();
+        // Windows stores tokens in the shared credential store, so a leak from
+        // any earlier run must not count as this machine's authorization.
+        store_token(dir.path(), "github.me", None).unwrap();
         let calls = Arc::new(StdMutex::new(vec![]));
         configure_for_test(dir.path().to_path_buf(), Box::new(Fake { calls: calls.clone(), usage_reply: json!({"login":"octocat","name":"The Octocat","public_repos":8,"followers":3938,"following":9,"public_gists":8}) }));
         assert_eq!(snapshot("github.me").unwrap().status, "empty");
@@ -276,5 +279,7 @@ mod tests {
         store_token(dir.path(), "github.me", Some("tok")).unwrap();
         let snap = snapshot("github.me").unwrap(); assert_eq!(snap.status, "error"); assert!(snap.rows.is_empty());
         assert!(snapshot("nope").is_err());
+        // Never leak the fixture token into the shared credential store.
+        store_token(dir.path(), "github.me", None).unwrap();
     }
 }
