@@ -7,6 +7,8 @@
  *          sync-impact panel without ambiguous current-component replacement copy,
  *          dynamic global-return guidance, repeatable sync/update, and one consolidated delete entry.
  *          Stock-source components also host the full-width watchlist/typeahead editor.
+ *          Weather/location-dependent components add a shared-location status line with an
+ *          inline SharedLocationPanel behind 「设置所在城市」 (see WeatherLocationRow.jsx).
  * [Pos] component node in pc/src/component-center
  * [Sync] If this file changes, update `pc/src/component-center/.folder.md`.
  */
@@ -33,6 +35,8 @@ import AuthProviderPanel from "./AuthProviderPanel.jsx";
 import {ProgramBackgroundStart} from './ProgramBackground.jsx';
 
 import {componentFeatures} from "./component-features.js";
+import {usesWeatherLocation} from "./weather-location.js";
+import WeatherLocationRow from "./WeatherLocationRow.jsx";
 
 const WasmComponentPreview = React.lazy(() => import("./WasmComponentPreview.jsx"));
 
@@ -166,6 +170,7 @@ export default function ComponentPreviewModal({
           <p className="component-preview-mode">{isDeviceOnly?'设备清单信息：本机没有安装源，不能试玩、修改按钮或重新同步；可以查看信息或移除设备副本。':component.appRuntime?.program?'画面为本机预览；后台程序按钮实际控制设备已安装版本。预览与设备存档独立，不会自动安装、录音或播放。':component.pcApplication||component.pcExtension||LOCAL_SOURCES.has(component.dataSource)||component.dataSource==='stocks.watchlist'?'真实服务控制：服务设置和数据操作会立即保存；底部“取消”只放弃未同步的按钮设置，不撤销已执行的服务操作。':'试玩预览：此处操作不会修改设备存档。按钮设置仅在同步成功后保存，取消不会修改设置。'}</p>
           <section aria-label="功能与数据来源"><h4>功能与数据来源</h4>
             {features.rows.length ? <dl>{features.rows.map(row=><React.Fragment key={row.id}><dt>{row.label}</dt><dd>{row.detail}{row.evidence&&<details><summary>查看所需能力</summary><small>{row.evidence}</small></details>}</dd></React.Fragment>)}</dl> : <p>{features.summary}</p>}
+            {usesWeatherLocation(component) && <WeatherLocationRow key={`weather-location-${component.id}`} active={active} />}
           </section>
           <ProgramBackgroundStart key={`${component.id}:${component.versionHash}`} component={component} isInstalled={isInstalled} installing={installing}/>
           {(hasCodexAccounts(component) || (/Mac/i.test(navigator.platform) && hasCodexAccounts(component, "codex.history"))) && <CodexAccounts key={`accounts-${component.id}:${component.versionHash}`} component={component} />}
