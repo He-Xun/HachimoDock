@@ -51,3 +51,81 @@ int main(void) {
 }
 ''', 'catchup_selector')
 
+
+def test_a_slow_decoder_still_plays_a_five_second_clip_in_about_five_seconds(tmp_path):
+    compile_run(tmp_path, r'''
+#include <assert.h>
+#include <stdio.h>
+#include "pet_p4_h264_timeline.h"
+
+/* The prefetch pipeline in miniature: one decode per job, the render thread takes a
+ * finished frame on its next 34 ms tick and then offers the following frame.
+ * `d` is the decode time, `p` the worker pack time. Returns wall ms of one pass. */
+static unsigned play(int frames, uint64_t duration_ms, unsigned d, unsigned p, bool catchup,
+    unsigned *skipped_out, unsigned *shown_out) {
+    pet_h264_timeline_t line = {0};
+    uint64_t now = 100000, first = 0;
+    int decoded = -1, shown = -1;
+    unsigned skipped = 0, shown_count = 0;
+    uint64_t ready_at = 0;
+    int ready_frame = -1;
+    int next = 0;
+    bool job = true;
+    uint64_t job_start = now;
+    for (; shown < frames - 1 && now < 100000 + 120000; now += 34) {
+        if (job) {
+            /* Resolve the worker job started at job_start. */
+            uint64_t t = job_start + d;
+            decoded = next;
+            for (unsigned n = 1; catchup && pet_h264_timeline_skip_pack(&line, decoded, t, n); n++) {
+                t += d;
+                decoded++;
+                skipped++;
+            }
+            ready_at = t + p;
+            ready_frame = decoded;
+            job = false;
+        }
+        if (ready_frame >= 0 && ready_at <= now) {
+            shown = ready_frame;
+            shown_count++;
+            if (!first) first = now;
+            line = (pet_h264_timeline_t){.first_ms = first, .last_present_ms = now,
+                .duration_ms = duration_ms, .frames = frames};
+            ready_frame = -1;
+            next = shown + 1;
+            job = shown < frames - 1;
+            job_start = now;
+        }
+    }
+    *skipped_out = skipped;
+    *shown_out = shown_count;
+    return (unsigned)(now - first);
+}
+
+int main(void) {
+    const struct { int frames; uint64_t ms; } clips[] = {{121, 5041}, {76, 5000}, {225, 15000}};
+    const struct { unsigned d, p; } speeds[] = {{37, 29}, {41, 30}, {60, 45}, {85, 63}};
+    for (unsigned c = 0; c < 3; c++) {
+        for (unsigned s = 0; s < 4; s++) {
+            unsigned skipped = 0, shown = 0;
+            unsigned old_ms = play(clips[c].frames, clips[c].ms, speeds[s].d, speeds[s].p, false, &skipped, &shown);
+            unsigned new_ms = play(clips[c].frames, clips[c].ms, speeds[s].d, speeds[s].p, true, &skipped, &shown);
+            printf("frames=%d clip=%llums d=%u p=%u without=%ums with=%ums skipped=%u shown=%u\n",
+                clips[c].frames, (unsigned long long)clips[c].ms, speeds[s].d, speeds[s].p, old_ms, new_ms, skipped, shown);
+            /* Catch-up never makes a clip longer, never freezes it and always ends on the tail. */
+            assert(new_ms <= old_ms);
+            assert(shown >= 2);
+            /* The stream is a P-frame chain, so every frame must still be decoded. The
+             * floor is the pure decode time; catch-up must stay within the pack and tick
+             * overhead of that floor (a 34 ms LCD tick plus one pack per shown frame),
+             * and a decoder that can keep up closes the clip to its real length. */
+            uint64_t floor_ms = (uint64_t)speeds[s].d * clips[c].frames;
+            uint64_t target_ms = floor_ms > clips[c].ms ? floor_ms : clips[c].ms;
+            assert(new_ms <= target_ms + (uint64_t)shown * (speeds[s].p + 34) + 400);
+            if (floor_ms * 100 <= clips[c].ms * 80) assert(new_ms <= clips[c].ms * 12 / 10);
+        }
+    }
+    return 0;
+}
+''', 'catchup_pipeline')

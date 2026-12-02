@@ -552,6 +552,7 @@ static char *prepare_status(
     cJSON_AddNumberToObject(prefetch,"cancelled",render.prefetch.cancelled);
     cJSON_AddNumberToObject(prefetch,"decodedFrames",render.prefetch.decoded_frames);
     cJSON_AddNumberToObject(prefetch,"presentedFrames",render.prefetch.presented_frames);
+    cJSON_AddNumberToObject(prefetch,"skippedFrames",render.prefetch.skipped_frames);
     cJSON_AddNumberToObject(prefetch,"lastWorkerUs",render.prefetch.last_worker_us);
     cJSON_AddNumberToObject(prefetch,"maxWorkerUs",render.prefetch.max_worker_us);
     cJSON_AddNumberToObject(prefetch,"lastDecodeUs",render.prefetch.last_decode_us);
