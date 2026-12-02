@@ -1545,7 +1545,7 @@ def test_p4_runtime_renders_pet_frames_to_lcd():
     assert "pet_p4_renderer_render(g_render_state, &render_view, now_ms)" in main
     assert "PET_P4_MAIN_RENDER_INTERVAL_MS CONFIG_PET_P4_MAIN_RENDER_INTERVAL_MS" in main
     assert re.search(
-        r"config PET_P4_MAIN_RENDER_INTERVAL_MS\b[^#]*?\bdefault 50",
+        r"config PET_P4_MAIN_RENDER_INTERVAL_MS\b[^#]*?\bdefault 33",
         read("main/Kconfig.projbuild"),
     )
     assert "PET_P4_MAIN_LOOP_DELAY_MS 1" in main
@@ -1649,6 +1649,9 @@ def test_p4_h264_uses_the_v9_single_slice_full_duration_aspect_fit_contract():
     assert "P4_APPEARANCE_HEIGHT: u32 = 480" in desktop
     assert "P4_APPEARANCE_FPS: u32 = 15" in desktop
     assert "P4_APPEARANCE_MAX_FRAMES: u32 = 225" in desktop
+    assert "P4_CUSTOM_APPEARANCE_FPS: u32 = 24" in desktop
+    assert "P4_CUSTOM_APPEARANCE_MAX_FRAMES: u32 = 320" in desktop
+    assert "P4_CUSTOM_READY_PROFILE_VERSION: u32 = 10" in desktop
     assert "P4_APPEARANCE_H264_CRF: u32 = 27" in desktop
     assert "P4_READY_PROFILE_VERSION: u32 = 9" in desktop
     assert '"p4-h264-v1"' in desktop

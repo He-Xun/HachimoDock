@@ -1979,6 +1979,13 @@ The Linux runtime consumes MP4/WAV. The P4 runtime consumes preprocessed packs:
 - Each family is aspect-fitted into a 640x480 canvas with black letterboxing and at most
   225 frames. Clips up to 15 seconds retain the 15 fps ceiling; longer clips
   lower the sampling rate so those frames span the complete source timeline.
+  Generated and imported appearances use a separate ready profile
+  (10-640x480-24fps-320f-h264-crf27): at most 24 fps and 320 frames, the same
+  timeline rule, matching the 24 fps provider clips. 320 is the firmware catalog
+  limit (PET_P4_ASSET_CATALOG_MAX_FRAMES). The device plays any manifest
+  ps/durationMs; the manifest ps is metadata and 15 fps packs keep playing
+  unchanged. A pack above 8 MiB (or a clip above 2 MiB) is re-sampled at 15 fps
+  on the PC before transfer.
 - Every family records `fps` for older-firmware fallback and exact
   `durationMs` timing. Firmware selects frames proportionally across that exact
   duration; `frameDurationMs` remains available as an older-firmware fallback.
