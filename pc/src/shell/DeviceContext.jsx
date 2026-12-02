@@ -59,6 +59,7 @@ import {
   pairedWifiTarget,
   pairedWifiTargetsEqual,
   preferredCompanionLinks,
+  reconcileAppearanceFromDeviceObservation,
   usbStatusSnapshotsEqual,
 } from "./DeviceContext.pure.js";
 
@@ -174,6 +175,64 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
   const appearanceUsbRef = useRef(usb);
   appearanceUsbRef.current = usb;
   useEffect(() => () => { appearanceAssignmentOwnerRef.current = null; }, []);
+  // 「当前形象」以设备实际 active pack 为权威（2026-12-02）：任何会改动设备形象
+  // 的同步（包括非本窗口发起的批量同步）都会让本地记录过期，因此在连接落定、
+  // 任意同步静默后做只读观察并跟随设备。只读、不重放、同步进行中不执行。
+  const appearanceReconcileTimerRef = useRef(null);
+  const appearanceReconcileInFlightRef = useRef(false);
+  const reconcileAppearanceFromDevice = useCallback(async () => {
+    if (appearanceReconcileInFlightRef.current || appearanceAssignmentOwnerRef.current) return;
+    const status = appearanceUsbRef.current;
+    if (!status?.connected || !status.boardDeviceId) return;
+    appearanceReconcileInFlightRef.current = true;
+    try {
+      const observation = await invoke("usb_query_active_appearance", {
+        expectedBoardDeviceId: status.boardDeviceId,
+      });
+      // 读取期间若新的点击已开始，展示由该点击自己的确认负责。
+      if (appearanceAssignmentOwnerRef.current) return;
+      const target = reconcileAppearanceFromDeviceObservation(observation, readActiveAppearanceId());
+      if (target) confirmAppearance(target.appearanceId);
+    } catch {
+      // 只读尽力而为：busy/隔离/未证明时保持现状，等下一次落定再对账。
+    } finally {
+      appearanceReconcileInFlightRef.current = false;
+    }
+  }, [confirmAppearance]);
+  const scheduleAppearanceReconcile = useCallback((delayMs = 1500) => {
+    if (appearanceReconcileTimerRef.current) clearTimeout(appearanceReconcileTimerRef.current);
+    appearanceReconcileTimerRef.current = setTimeout(() => {
+      appearanceReconcileTimerRef.current = null;
+      void reconcileAppearanceFromDevice();
+    }, delayMs);
+  }, [reconcileAppearanceFromDevice]);
+  useEffect(() => () => {
+    if (appearanceReconcileTimerRef.current) clearTimeout(appearanceReconcileTimerRef.current);
+  }, []);
+  // 连接代次（板卡+boot+连接 ID）落定后对账一次。
+  const usbBindScope = usb.connected && usb.boardDeviceId
+    ? `${usb.boardDeviceId}|${usb.bootId}|${usb.connectionId}` : "";
+  const appearanceReconcileScopeRef = useRef("");
+  useEffect(() => {
+    if (!usbBindScope) { appearanceReconcileScopeRef.current = ""; return; }
+    if (appearanceReconcileScopeRef.current === usbBindScope) return;
+    appearanceReconcileScopeRef.current = usbBindScope;
+    scheduleAppearanceReconcile(2500);
+  }, [usbBindScope, scheduleAppearanceReconcile]);
+  // 任意 USB 形象同步（含批量、非本窗口发起）进入静默期后对账一次。
+  useEffect(() => {
+    let unlisten = null;
+    let disposed = false;
+    listen("usb-sync-progress", () => scheduleAppearanceReconcile(10000))
+      .then((stop) => {
+        if (disposed) { try { stop(); } catch { /* already gone */ } } else { unlisten = stop; }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      try { unlisten?.(); } catch { /* keep the reconciliation result */ }
+    };
+  }, [scheduleAppearanceReconcile]);
   // 实时对话（2026-09-18）：Rust 持有会话，这里只镜像状态并把板端按键请求解析成当前形象。
   const [realtimeChat, setRealtimeChat] = useState({ active: false, state: "idle", error: "", reason: "" });
   const realtimeReconcilerRef = useRef(null);
@@ -651,9 +710,12 @@ export function DeviceContextProvider({ binding: bindingProp, onBindingChange, c
             ...appearanceSyncMeta,
           });
         }
+        // 设备侧可能已经切换（例如确认守卫在提交后失败）；落定后只读对账，
+        // 让「当前形象」始终等于设备实际形象。
+        scheduleAppearanceReconcile();
       }
     },
-    [confirmAppearance, applyWifiDesktopPet, binding, currentDisplay, activeAgentId, onlineBoardDeviceId, usb.boardDeviceId, usb.connectionId, usb.bootId, wifi],
+    [confirmAppearance, applyWifiDesktopPet, binding, currentDisplay, activeAgentId, onlineBoardDeviceId, usb.boardDeviceId, usb.connectionId, usb.bootId, wifi, scheduleAppearanceReconcile],
   );
 
   const pushToast = useOptionalToast()?.push;
