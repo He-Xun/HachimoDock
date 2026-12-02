@@ -31,7 +31,7 @@ typedef struct {
   uint32_t window_samples, submitted_frames, unchanged_frames;
   pet_render_lifetime_t lifetime;
 #if PET_P4_H264_PREFETCH
-  struct {uint32_t jobs,completed,cancelled,decoded_frames,presented_frames;
+  struct {uint32_t jobs,completed,cancelled,decoded_frames,presented_frames,skipped_frames;
     uint32_t last_worker_us,max_worker_us,last_decode_us,max_decode_us;
 #if PET_P4_H264_WORKER_PACK
     uint32_t last_offer_us,max_offer_us;

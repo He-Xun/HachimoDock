@@ -19,6 +19,7 @@ def clip_binary(tmp_path_factory):
 #include <string.h>
 #include "pet_p4_component_media.h"
 #include "pet_p4_prefetch_lifetime.h"
+#include "pet_p4_h264_timeline.h"
 #define EXT_RAM_BSS_ATTR
 #define PET_P4_UI_WIDTH 640
 #define PET_P4_UI_HEIGHT 480
@@ -40,6 +41,8 @@ static pet_h264_prefetch_job_t g_h264_prefetch_job;
 static pet_h264_packed_view_t g_h264_packed_current;
 static int g_h264_presented_frame=-1;
 static uint64_t g_h264_first_presented_ms;
+static pet_h264_timeline_t g_h264_timeline;
+static char g_h264_timeline_path[80];
 static bool g_h264_tail_confirmed;
 static bool g_h264_rgb_cached=true;
 static char g_h264_presented_path[80];

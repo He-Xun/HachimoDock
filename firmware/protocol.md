@@ -2429,6 +2429,16 @@ No decoder reset/free or encoded-source reuse precedes physical retirement.
 The exact native program window excludes a physical codec job without changing
 fuel, instruction budgets, lifecycle cancellation or accepted-event ordering.
 
+Appearance playback follows the clip clock, not the LCD submission count. The
+selected frame is `elapsed * frames / durationMs` since frame 0 was presented,
+so a decoder that cannot keep up drops frames and the clip still ends on time.
+H.264 frames are decoded in stream order (the clips are one IDR plus P frames).
+When the worker finishes a frame that is already two or more frames behind the
+clock and the last presented frame is under 150 ms old, it decodes the next frame
+in the same job without paying for the pack (at most 6 decodes per job). It
+always ends by delivering a frame. `runtime.nativePrefetch.skippedFrames` counts
+those stale frames; `decodedFrames - skippedFrames` is the presented count.
+
 The separate private `dirty-parent` keeps `PET_P4_APP_DIRTY_CACHE` and
 `PET_P4_SPARE_UPDATE` default OFF. No wire/schema or public capability changes.
 Exact resolved native app keys may select bounded dirty-region repaint through

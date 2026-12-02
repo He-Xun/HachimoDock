@@ -3,6 +3,11 @@
  * encoded-source pin. No new task, guest service, driver or priority policy.
  * Mux protects descriptors/lifetime only; no codec/broker/alloc/wait in mux. */
 #if PET_P4_H264_PREFETCH
+#include "pet_p4_h264_timeline.h"
+/* Clip clock shared with the worker. Written by the render thread at take/reset,
+ * copied by the worker at claim; both only under g_asset_prepare_mux. */
+static pet_h264_timeline_t g_h264_timeline;
+static char g_h264_timeline_path[80];
 static char g_h264_presented_path[80];
 static uint64_t g_h264_first_presented_ms;
 static uint64_t g_h264_selection_ms;
@@ -204,6 +209,7 @@ static bool h264_prefetch_reset(void){
   g_h264_first_presented_ms=0;g_h264_presented_path[0]=0;
   g_h264_tail_confirmed=false;
   portENTER_CRITICAL(&g_asset_prepare_mux);
+  g_h264_timeline=(pet_h264_timeline_t){0};g_h264_timeline_path[0]=0;
   h264_prefetch_cancel_locked();
   pet_resource_owner_t owner=g_h264_prefetch_job.owner;
   bool retired=!g_h264_prefetch_lifetime.self||pet_prefetch_retire(&g_h264_prefetch_lifetime);
@@ -221,9 +227,14 @@ static bool h264_prefetch_reset(void){
 
 static bool h264_prefetch_worker(void){
   pet_h264_prefetch_job_t job;pet_p4_asset_cache_entry_t source={0};bool execute=false;
+  pet_h264_timeline_t line={0};uint32_t skipped=0;
   portENTER_CRITICAL(&g_asset_prepare_mux);
   bool claimed=!g_h264_program_window&&pet_prefetch_claim(g_h264_prefetch_job.ticket,&execute);
-  if(claimed){job=g_h264_prefetch_job;if(job.source)source=*job.source;}
+  if(claimed){
+    job=g_h264_prefetch_job;if(job.source)source=*job.source;
+    /* Only the main-page appearance that owns this exact path has a clip clock. */
+    if(!strcmp(job.path,g_h264_timeline_path))line=g_h264_timeline;
+  }
   portEXIT_CRITICAL(&g_asset_prepare_mux);
   if(!claimed)return false;
   int64_t started_us=esp_timer_get_time();
@@ -235,6 +246,20 @@ static bool h264_prefetch_worker(void){
 #endif
   if(ok&&job.restart)ok=start_h264_decoder_role(job.path,source.bytes,source.size,&trace,&source);
   if(ok)ok=decode_next_h264_frame_role(job.width,job.height,false,&job.decode_us,&source);
+  /* A decoder slower than the clip must drop frames, never stretch the clip.
+   * The stream is a P-frame chain, so every frame is still decoded in order;
+   * only the pack and the presentation of a stale frame are skipped. Each pass
+   * is one decode with the same authority check, and the job always ends by
+   * delivering a frame: the bound is PET_H264_CATCHUP_MAX_DECODES decodes and
+   * PET_H264_CATCHUP_MAX_PRESENT_GAP_MS since the last presented frame. */
+  for(unsigned decodes=1;ok&&g_h264_decoded_frame==job.frame
+      &&pet_h264_timeline_skip_pack(&line,g_h264_decoded_frame,renderer_monotonic_ms(),decodes);decodes++){
+    if(!(job.source&&asset_prepare_current(&source)))break;
+    uint32_t next_us=0;
+    ok=decode_next_h264_frame_role(job.width,job.height,false,&next_us,&source);
+    if(!ok)break;
+    job.decode_us=next_us;job.frame=g_h264_decoded_frame;skipped++;
+  }
   bool authority=job.source&&asset_prepare_current(&source);
   ok=ok&&authority;
   if(ok){job.output=g_h264_output;job.output_size=g_h264_output_size;ok=g_h264_decoded_frame==job.frame;}
@@ -271,7 +296,9 @@ static bool h264_prefetch_worker(void){
   portENTER_CRITICAL(&g_metrics_lock);
   pet_render_counter_increment(&g_metrics.prefetch.completed);
   if(!delivered)pet_render_counter_increment(&g_metrics.prefetch.cancelled);
-  if(ok)pet_render_counter_increment(&g_metrics.prefetch.decoded_frames);
+  /* Every frame the codec produced counts, including the stale ones of a catch-up job. */
+  for(uint32_t n=ok?1U+skipped:0U;n;n--)pet_render_counter_increment(&g_metrics.prefetch.decoded_frames);
+  for(uint32_t n=skipped;n;n--)pet_render_counter_increment(&g_metrics.prefetch.skipped_frames);
   g_metrics.prefetch.last_worker_us=job.wall_us;g_metrics.prefetch.last_decode_us=job.decode_us;
   if(job.wall_us>g_metrics.prefetch.max_worker_us)g_metrics.prefetch.max_worker_us=job.wall_us;
   if(job.decode_us>g_metrics.prefetch.max_decode_us)g_metrics.prefetch.max_decode_us=job.decode_us;
@@ -360,6 +387,12 @@ static bool render_h264_asset_frame_async(const pet_p4_asset_selection_t *asset,
     }
     g_h264_presented_frame=ready.frame;
     if(!g_h264_first_presented_ms)g_h264_first_presented_ms=now_ms;
+    portENTER_CRITICAL(&g_asset_prepare_mux);
+    g_h264_timeline=(pet_h264_timeline_t){.first_ms=g_h264_first_presented_ms,.last_present_ms=now_ms,
+      .duration_ms=duration_ms,.frames=asset->frames};
+    memcpy(g_h264_timeline_path,path,strnlen(path,sizeof(g_h264_timeline_path)-1));
+    g_h264_timeline_path[strnlen(path,sizeof(g_h264_timeline_path)-1)]=0;
+    portEXIT_CRITICAL(&g_asset_prepare_mux);
     uint32_t latency=elapsed_us_clamped((int64_t)ready.enqueued_us,esp_timer_get_time());
     portENTER_CRITICAL(&g_metrics_lock);
     pet_render_counter_increment(&g_metrics.prefetch.presented_frames);
