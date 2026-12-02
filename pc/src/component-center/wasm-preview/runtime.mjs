@@ -249,6 +249,8 @@ export async function createRuntime(bytes, initialSave = {}, host = {}) {
     },
   } });
   const exports = instance.exports;
+  const simMemory = exports.memory;
+  globalThis.__hachiSimMemory = instance.exports.memory;
   for (const [name, argc] of Object.entries(required)) {
     if (typeof exports[name] !== "function" || exports[name].length !== argc) {
       throw new Error("组件入口不完整");
