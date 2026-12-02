@@ -41,6 +41,10 @@ extern "C" {
 #define PET_P4_STATS_MAX 768
 #define PET_P4_ASSET_MANIFEST_MAX 65536
 #define PET_P4_DONE_HOLD_MS 60000ULL
+/* The follow completion text is a notification: it fades after six seconds
+ * instead of lingering until the next turn. Session cards keep their own
+ * PET_P4_DONE_HOLD_MS terminal lifetime. */
+#define PET_P4_NOTICE_HOLD_MS 6000ULL
 #define PET_P4_HOST_HEARTBEAT_TIMEOUT_MS 6000ULL
 #define PET_P4_SESSION_SNAPSHOT_TIMEOUT_MS 30000ULL
 #define PET_P4_ASSET_TRANSFER_IDLE_TIMEOUT_MS 15000ULL

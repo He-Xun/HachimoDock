@@ -1,6 +1,7 @@
 #include "pet_p4_touch.h"
 #include "pet_p4_system_settings.h"
 #include "pet_p4_conversation.h"
+#include "pet_p4_view.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -602,6 +603,11 @@ static void process_touch_event(
   void *ctx,
   const pet_p4_touch_event_t *event
 ) {
+  /* Any touch dismisses a visible completion notice first; the gesture itself
+   * keeps its usual handling afterwards. */
+  if (pet_p4_view_notice_active(state)) {
+    pet_p4_view_dismiss_notice(state);
+  }
   if (pet_p4_conversation_active(state)) {
     if (event->gesture == PET_P4_TOUCH_SWIPE_LEFT || event->gesture == PET_P4_TOUCH_SWIPE_UP)
       pet_p4_conversation_move(state, -1, event->ts_ms);

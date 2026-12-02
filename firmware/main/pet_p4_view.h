@@ -42,6 +42,15 @@ typedef struct {
 
 void pet_p4_build_view_model(const pet_p4_runtime_state_t *state, pet_p4_view_model_t *out);
 
+/* Follow completion/error notification lifecycle. A terminal bubble carrying
+ * text is the notification the user reads; waiting_user asks the user and is
+ * never dismissed silently. The notice must be dismissible by input and fade
+ * after the done hold, matching the 60 s terminal lifetime Session cards use.
+ */
+bool pet_p4_view_notice_active(const pet_p4_runtime_state_t *state);
+void pet_p4_view_dismiss_notice(pet_p4_runtime_state_t *state);
+void pet_p4_view_expire_done_hold(pet_p4_runtime_state_t *state, unsigned long long now_ms);
+
 #ifdef __cplusplus
 }
 #endif

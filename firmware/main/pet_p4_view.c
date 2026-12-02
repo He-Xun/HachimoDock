@@ -1,6 +1,7 @@
 #include "pet_p4_view.h"
 #include "pet_p4_conversation.h"
 
+#include <stdio.h>
 #include <string.h>
 
 static bool text_is_empty(const char *value) {
@@ -151,4 +152,41 @@ void pet_p4_build_view_model(const pet_p4_runtime_state_t *state, pet_p4_view_mo
     out->body = compact_pet_status_label(out->status);
     out->compact_bubble = true;
   }
+}
+
+bool pet_p4_view_notice_active(const pet_p4_runtime_state_t *state) {
+  if (!state || pet_p4_conversation_active(state)) return false;
+  pet_p4_view_status_t status = status_from_state(state);
+  if (status != PET_P4_VIEW_STATUS_DONE && status != PET_P4_VIEW_STATUS_ERROR
+      && status != PET_P4_VIEW_STATUS_STOPPED) {
+    return false;
+  }
+  return state->current_speech[0] != '\0' || state->current_title[0] != '\0';
+}
+
+void pet_p4_view_dismiss_notice(pet_p4_runtime_state_t *state) {
+  if (!state) return;
+  /* Hide the notification text and return the pet to its idle presentation.
+   * Only the display is cleared; session cards and telemetry stay untouched. */
+  state->current_title[0] = '\0';
+  snprintf(
+    state->current_speech,
+    sizeof(state->current_speech),
+    "%s",
+    compact_pet_status_label(PET_P4_VIEW_STATUS_IDLE)
+  );
+  state->current_status_text[0] = '\0';
+  snprintf(state->current_state, sizeof(state->current_state), "idle");
+  snprintf(state->current_status, sizeof(state->current_status), "idle");
+  snprintf(state->current_event, sizeof(state->current_event), "notice_dismiss");
+  state->done_until_ms = 0;
+  state->last_update_ms += 1;
+}
+
+void pet_p4_view_expire_done_hold(pet_p4_runtime_state_t *state, unsigned long long now_ms) {
+  if (!state || state->done_until_ms == 0 || now_ms < state->done_until_ms) return;
+  /* The done hold elapsed: the completion text must fade like the Session
+   * cards do, never stay on screen until the next turn rewrites it. */
+  pet_p4_view_dismiss_notice(state);
+  snprintf(state->current_event, sizeof(state->current_event), "done_timeout");
 }

@@ -25,6 +25,7 @@
 #include "pet_p4_audio.h"
 #include "pet_p4_ota.h"
 #include "pet_p4_conversation.h"
+#include "pet_p4_view.h"
 #include "pet_p4_system_settings.h"
 #include "pet_p4_usb_native.h"
 #if PET_P4_SYSTEM_WIFI
@@ -2009,6 +2010,13 @@ void pet_p4_input_process(
     if (handle_approval_input(state, send_line, ctx, &event)) {
       memset(g_pending_clicks, 0, sizeof(g_pending_clicks));
       continue;
+    }
+    /* Any physical key press while the completion notice is up dismisses the
+     * notice; the press itself keeps its bound action so no navigation flow is
+     * stolen. This is the button half of the notice hide path (the screen
+     * touch half lives in the touch handler, the fade half in the done hold). */
+    if (pet_p4_view_notice_active(state)) {
+      pet_p4_view_dismiss_notice(state);
     }
     if (event.control == PET_P4_INPUT_CONTROL_SW1 &&
         !active_global_priority_binding(state, "button.sw1.short_press") &&

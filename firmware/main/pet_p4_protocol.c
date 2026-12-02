@@ -20,6 +20,7 @@
 #include "pet_p4_usb_native.h"
 #include "pet_p4_variable_owners.h"
 #include "pet_p4_conversation.h"
+#include "pet_p4_view.h"
 #include "pet_p4_audio.h"
 #include "pet_p4_audio_patch.h"
 #include "pet_p4_system_cues.h"
@@ -2684,14 +2685,11 @@ void pet_p4_state_process(pet_p4_runtime_state_t *state, unsigned long long now_
   const char *lifecycle = runtime_lifecycle(state);
   if (lifecycle_is(lifecycle, "done")) {
     if (state->done_until_ms == 0) {
-      state->done_until_ms = now_ms + PET_P4_DONE_HOLD_MS;
-    } else if (now_ms >= state->done_until_ms) {
-      copy_text(state->current_state, sizeof(state->current_state), "idle");
-      copy_text(state->current_status, sizeof(state->current_status), "idle");
-      copy_text(state->current_event, sizeof(state->current_event), "done_timeout");
-      state->current_status_text[0] = '\0';
-      state->done_until_ms = 0;
-      state->last_update_ms += 1;
+      state->done_until_ms = now_ms + PET_P4_NOTICE_HOLD_MS;
+    } else {
+      /* Hide side of the done hold: the completion text fades to the idle
+       * presentation instead of staying on screen until the next turn. */
+      pet_p4_view_expire_done_hold(state, now_ms);
     }
   } else {
     state->done_until_ms = 0;
