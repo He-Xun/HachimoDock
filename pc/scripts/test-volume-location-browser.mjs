@@ -57,10 +57,19 @@ async function scenario(name, panel, test) {
         if(cmd==="plugin:fs|exists")return false;
         h.calls.push({cmd,...structuredClone(args)});
         if(cmd==="shared_location_status")return structuredClone(h.location);
-        if(cmd==="shared_location_suggest")return [];
+        if(cmd==="shared_location_suggest")return structuredClone(h.suggestions||[]);
         if(cmd==="shared_location_configure" && args.input.mode==="off") {
           if(h.deferOff)await new Promise(resolve=>{h.finishOff=resolve;});
           h.location={...manual,mode:"off",source:null,status:"off",city:"",lat:null,lon:null};
+          return structuredClone(h.location);
+        }
+        if(cmd==="shared_location_configure" && args.input.mode==="manual") {
+          const picked=args.input.manual;
+          h.location={...manual,city:picked.city,lat:picked.lat??30.59,lon:picked.lon??114.31};
+          return structuredClone(h.location);
+        }
+        if(cmd==="shared_location_configure" && args.input.mode==="auto") {
+          h.location={...manual,mode:"auto",source:"ip",city:"西安",lat:34.34,lon:108.94};
           return structuredClone(h.location);
         }
         if(cmd==="lan_volume_request") {
@@ -224,6 +233,44 @@ try {
     await undo.click();
     assert.equal(await city.inputValue(),"");
     assert.deepEqual(await configurations(),[{mode:"off",manual:null}]);
+  });
+
+  await scenario("typed city: unhighlighted Enter saves manual city; reopen keeps it","location",async page=>{
+    // 真机故事：IP 自动定位在“西安”，用户输入“武汉”。
+    await page.evaluate(()=>{
+      harness.location={...harness.location,mode:"auto",source:"ip",city:"西安",lat:34.34,lon:108.94,expiresAt:1900000000};
+      harness.suggestions=[
+        {id:1,label:"武汉, 湖北省, 中国",city:"武汉",region:"湖北省",country:"中国",lat:30.59,lon:114.31},
+        {id:2,label:"汉口, 湖北省, 中国",city:"汉口",region:"湖北省",country:"中国",lat:30.58,lon:114.27}];
+      harness.render();
+    });
+    const region=page.getByRole("region",{name:"地区位置"});
+    const city=region.getByRole("combobox");
+    await page.waitForFunction(s=>document.querySelector('.shared-location__city')?.textContent===s,"西安");
+    await city.fill("武汉");
+    // 联想列表已出现但无高亮：Enter 必须提交保存，不能吞成“选中第 0 条候选”。
+    await region.getByRole("option").first().waitFor();
+    await city.press("Enter");
+    await page.waitForFunction(()=>document.querySelector('.shared-location__city')?.textContent==="武汉");
+    assert.equal(await region.locator(".shared-location__mode").innerText(),"手动");
+    const savedInputs=()=>page.evaluate(()=>harness.calls.filter(c=>c.cmd==="shared_location_configure").map(c=>c.input));
+    assert.deepEqual(await savedInputs(),[{mode:"manual",manual:{city:"武汉"}}]);
+    // “打开还是西安”回归：收起再展开（重新读取 status）后仍是手动武汉。
+    await page.evaluate(()=>harness.render({active:false}));
+    await settle(page);
+    await page.evaluate(()=>harness.render());
+    await settle(page);
+    assert.equal(await region.locator(".shared-location__city").innerText(),"武汉");
+    assert.equal(await city.inputValue(),"武汉");
+    // 显式高亮候选后 Enter 才改草稿，且仍不自动保存。
+    await city.fill("汉口");
+    await region.getByRole("option").first().waitFor();
+    await city.press("ArrowDown");
+    await city.press("Enter");
+    assert.equal(await city.inputValue(),"武汉, 湖北省, 中国");
+    assert.deepEqual(await savedInputs(),[{mode:"manual",manual:{city:"武汉"}}]);
+    // 未保存草稿不得冒充已生效状态：显示行仍是保存过的武汉。
+    assert.equal(await region.locator(".shared-location__city").innerText(),"武汉");
   });
 } finally {await browser.close();}
 if(failures.length)process.exitCode=1;

@@ -660,3 +660,50 @@ test("联想失败只给短提示且不自动重试，新输入后才可重新�
   h.calls("shared_location_configure")[0].resolve(manual({ city: "新样例区", lat: 12.34, lon: 56.78 }));
   assert.equal(await saving, true);
 });
+
+// 用户真机故事对齐 shared_location.rs 语义：IP 自动城市只在 auto 生效，
+// 手动城市锁定后重启保持，只有显式切回 auto 才恢复 IP 估算。
+test("填城市→保存立即生效为手动城市→重开面板保持→auto 切回才恢复 IP 估算", async () => {
+  const h = harness();
+  const ipCity = snapshot({
+    mode: "auto", status: "ready", source: "ip", city: "西安", lat: 34.34, lon: 108.94,
+    updatedAt: 1_800_000_000, expiresAt: 1_800_003_600,
+  });
+  await h.activate(ipCity);
+  // 自动模式下显示 IP 估算城市，草稿不预填。
+  assert.equal(describeSharedLocation(h.controller.getSnapshot().snapshot).title, "西安");
+  assert.deepEqual(h.controller.getSnapshot().draft, { mode: "auto", city: "", lat: "", lon: "" });
+  // 用户填“武汉”并保存：等同 SharedLocationPanel.saveManual 的 mode-only edit。
+  editCity(h, "武汉");
+  h.controller.edit({ mode: "manual" });
+  const saving = h.controller.save();
+  assert.deepEqual(h.calls("shared_location_configure")[0].args[1].input,
+    { mode: "manual", manual: { city: "武汉" } });
+  h.calls("shared_location_configure")[0].resolve(manual({ city: "武汉", lat: 30.59, lon: 114.31 }));
+  assert.equal(await saving, true);
+  let state = h.controller.getSnapshot();
+  assert.equal(state.snapshot.mode, "manual");
+  assert.equal(state.snapshot.source, "manual");
+  assert.equal(describeSharedLocation(state.snapshot).title, "武汉");
+  assert.deepEqual([state.snapshot.lat, state.snapshot.lon], [30.59, 114.31]);
+  assert.equal(state.dirty, false);
+  // 重开面板（重新激活并读取 status）不回丢手动城市。
+  h.controller.setActive(false);
+  await h.activate(manual({ city: "武汉", lat: 30.59, lon: 114.31 }));
+  state = h.controller.getSnapshot();
+  assert.equal(state.snapshot.city, "武汉");
+  assert.equal(state.snapshot.mode, "manual");
+  assert.equal(describeSharedLocation(state.snapshot).title, "武汉");
+  assert.equal(state.draft.city, "武汉");
+  // 显式切回自动才放弃锁定城市并恢复 IP 估算。
+  h.controller.edit({ mode: "auto" });
+  const back = h.controller.save();
+  assert.deepEqual(h.calls("shared_location_configure")[1].args[1].input, { mode: "auto", manual: null });
+  h.calls("shared_location_configure")[1].resolve(ipCity);
+  assert.equal(await back, true);
+  state = h.controller.getSnapshot();
+  assert.equal(state.snapshot.mode, "auto");
+  assert.equal(state.snapshot.city, "西安");
+  assert.equal(state.snapshot.source, "ip");
+  assert.deepEqual(state.draft, { mode: "auto", city: "", lat: "", lon: "" });
+});

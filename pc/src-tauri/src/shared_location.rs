@@ -365,6 +365,7 @@ pub struct LocationSuggestion {
 }
 fn suggestion(result: &Value, search: &AreaSearch) -> Option<LocationSuggestion> {
     if !region_feature(result["feature_code"].as_str()?)
+        || city_key(result["name"].as_str()?) != city_key(&search.leaf)
         || !search.parents.iter().all(|parent| parent_matches(parent, result)) { return None; }
     let city = name(result["name"].as_str()?, 60)?;
     let lat = result["latitude"].as_f64()?;
@@ -571,26 +572,7 @@ pub fn configure(dir: PathBuf) {
     }
     s.configured = true;
     s.path = Some(dir.join("shared-location.json"));
-    let result = (|| {
-        let p = s.path.as_ref().unwrap();
-        let mut file = match fs::File::open(p) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
-            Err(_) => return Err(()),
-        };
-        let mut bytes = Vec::new();
-        std::io::Read::by_ref(&mut file)
-            .take(4097)
-            .read_to_end(&mut bytes)
-            .map_err(|_| ())?;
-        if bytes.len() > 4096 {
-            return Err(());
-        }
-        let mut c: Config = serde_json::from_slice(&bytes).map_err(|_| ())?;
-        c.validate().map_err(|_| ())?;
-        Ok(c)
-    })();
-    match result {
+    match load(s.path.as_ref().unwrap()) {
         Ok(c) => s.config = c,
         Err(()) => {
             s.config = Config {
@@ -601,6 +583,24 @@ pub fn configure(dir: PathBuf) {
             s.error = "位置设置无法读取，已暂停定位；原文件未改写".into();
         }
     }
+}
+fn load(p: &PathBuf) -> Result<Config, ()> {
+    let mut file = match fs::File::open(p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(_) => return Err(()),
+    };
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(4097)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    if bytes.len() > 4096 {
+        return Err(());
+    }
+    let mut c: Config = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    c.validate().map_err(|_| ())?;
+    Ok(c)
 }
 fn save(path: &PathBuf, c: &Config) -> Result<(), String> {
     let parent = path.parent().ok_or("位置配置目录不可用")?;
@@ -923,5 +923,81 @@ mod tests {
             );
         }
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn suggestions_only_match_the_typed_name_not_fuzzy_neighbours() {
+        let search = area_search("武汉").unwrap();
+        let row = json!({"id":1,"name":"武汉","feature_code":"PPLA2","latitude":30.59,
+            "longitude":114.31,"country":"中国","admin1":"湖北省"});
+        assert!(suggestion(&row, &search).is_some());
+        let neighbour = json!({"id":2,"name":"汉口","feature_code":"PPLA","latitude":30.58,
+            "longitude":114.27,"country":"中国","admin1":"湖北省"});
+        assert!(suggestion(&neighbour, &search).is_none());
+        // 英文名经别名映射仍可命中同一城市，联想不因拼写丢候选。
+        let english = json!({"id":3,"name":"Wuhan","feature_code":"PPLA2","latitude":30.59,
+            "longitude":114.31,"country":"中国","admin1":"湖北省"});
+        assert!(suggestion(&english, &search).is_some());
+    }
+    #[test]
+    fn city_only_input_resolves_offline_and_keeps_the_user_label() {
+        // The IPC shape from the panel: no coordinates typed, city name only.
+        let config =
+            parse_configure(json!({"mode":"manual","manual":{"city":"武汉"}})).unwrap();
+        let m = config.manual.as_ref().unwrap();
+        assert_eq!(config.mode, "manual");
+        assert_eq!(m.city, "武汉");
+        assert!((m.lat - 30.59).abs() < 0.02 && (m.lon - 114.31).abs() < 0.02);
+        // A suggestion-selected city carries its own coordinates and label.
+        let config = parse_configure(json!({"mode":"manual","manual":{"city":"武汉, 湖北省","lat":30.59,"lon":114.31}})).unwrap();
+        assert_eq!(config.manual.as_ref().unwrap().city, "武汉, 湖北省");
+        // Switching back to auto is what releases a locked city.
+        let config = parse_configure(json!({"mode":"auto","manual":null})).unwrap();
+        assert_eq!(config.mode, "auto");
+        assert!(config.manual.is_none());
+    }
+    #[test]
+    fn manual_city_replaces_auto_persists_and_drives_weather_consumers() {
+        let root = std::env::temp_dir()
+            .join(format!("pet-shared-city-e2e-{}", uuid::Uuid::new_v4()));
+        configure(root.clone());
+        // 用户在面板填“武汉”保存：status 立即变为手动城市。
+        let saved = configure_input_expected(
+            parse_configure(json!({"mode":"manual","manual":{"city":"武汉"}})).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(saved.mode, "manual");
+        assert_eq!(saved.status, "ready");
+        assert_eq!(saved.source.as_deref(), Some("manual"));
+        assert_eq!(saved.city, "武汉");
+        // 天气与 UV 推送的共享定位立即跟随新坐标。
+        assert_eq!(current().city, "武汉");
+        let (location, error, source) = weather().unwrap();
+        assert_eq!(location.city, "武汉");
+        assert!((location.lat - 30.59).abs() < 0.02 && (location.lon - 114.31).abs() < 0.02);
+        assert!(error.is_empty());
+        assert_eq!(source, "manual");
+        // 重启不丢：按启动加载路径从磁盘还原手动城市。
+        let loaded = load(&root.join("shared-location.json")).unwrap();
+        assert_eq!(loaded.mode, "manual");
+        assert_eq!(loaded.manual.as_ref().unwrap().city, "武汉");
+        // 切回自动才放弃锁定城市；auto 需重新估算，manual 城市不得残留。
+        store().lock().unwrap().busy = true; // test runs offline: no IP lookup worker
+        let back = configure_input_expected(
+            parse_configure(json!({"mode":"auto","manual":null})).unwrap(),
+            None,
+        )
+        .unwrap();
+        let mut guard = store().lock().unwrap();
+        guard.busy = false;
+        guard.next = now() + 3600;
+        drop(guard);
+        assert_eq!(back.mode, "auto");
+        assert_ne!(back.status, "ready");
+        assert!(back.city.is_empty());
+        let loaded = load(&root.join("shared-location.json")).unwrap();
+        assert_eq!(loaded.mode, "auto");
+        assert!(loaded.manual.is_none());
+        let _ = fs::remove_dir_all(root);
     }
 }

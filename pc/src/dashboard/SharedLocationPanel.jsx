@@ -31,6 +31,9 @@ export default function SharedLocationPanel({ active = false, invokeCommand = in
   const disabled = saving || active !== true;
   const saveFeedback = state.saveError?.includes("同名") ? "地区存在同名，请补充省市"
     : state.saveError?.includes("未找到") ? "未找到地区，请补充省市"
+    : state.saveError?.includes("地区查询") ? "地区查询失败，未能保存；请检查网络后重试"
+    : state.saveError?.includes("位置设置已变化") ? "位置设置已被其他窗口修改，未能保存；请刷新后再保存"
+    : state.saveError?.includes("损坏或无法读取") ? "原位置设置无法读取，未覆盖保存；请刷新核对"
     : "保存未确认，请刷新核对";
   const feedback = validation.city ? validation.city
     : state.saveError ? saveFeedback
@@ -79,9 +82,11 @@ export default function SharedLocationPanel({ active = false, invokeCommand = in
               if ((event.key === "ArrowDown" || event.key === "ArrowUp") && suggestionsOpen) {
                 event.preventDefault();
                 controller.moveSuggestion(event.key === "ArrowDown" ? 1 : -1);
-              } else if (event.key === "Enter" && suggestionsOpen) {
+              } else if (event.key === "Enter" && suggestionsOpen && suggestionIndex >= 0) {
+                // Only an explicitly highlighted candidate is chosen; an
+                // unhighlighted Enter falls through and submits the typed city.
                 event.preventDefault();
-                controller.chooseSuggestion(suggestionIndex >= 0 ? suggestionIndex : 0);
+                controller.chooseSuggestion(suggestionIndex);
               } else if (event.key === "Escape") {
                 event.preventDefault();
                 controller.clearSuggestions();
