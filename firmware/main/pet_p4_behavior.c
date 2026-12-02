@@ -96,9 +96,9 @@ int pet_p4_behavior_video_target_frame(
   if (presented < 0 || now_ms < behavior->first_video_frame_ms) return 0;
   uint64_t elapsed = now_ms - behavior->first_video_frame_ms;
   if (!behavior->play_video_once && presented == frames - 1 && elapsed >= duration_ms) return 0;
-  int due = elapsed >= duration_ms ? frames - 1 : (int)(elapsed * (uint64_t)frames / duration_ms);
-  /* Advance at most one frame per LCD submission. */
-  return due > presented + 1 ? presented + 1 : due;
+  /* The frame due on the clip timeline. A slow decoder or LCD drops frames to
+   * catch up; it never stretches the clip. */
+  return elapsed >= duration_ms ? frames - 1 : (int)(elapsed * (uint64_t)frames / duration_ms);
 }
 
 static int rotating_prefix(
