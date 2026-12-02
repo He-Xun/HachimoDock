@@ -39,7 +39,9 @@ int main(void) {
     pet_p4_behavior_presented_video_frame(&view, 0, 250);
     pet_p4_behavior_presented_video_frame(&view, 47, 5050);
     assert(pet_p4_behavior_select_video(&view, &catalog, "idle", 2, 5100, true) == 0);
-    assert(pet_p4_behavior_video_target_frame(&view, 75, 5000, 5100) == 48);
+    /* The target follows the clip clock (4850 ms in => frame 72) and is never
+     * clamped to presented + 1: a slow decoder drops frames, it never stretches. */
+    assert(pet_p4_behavior_video_target_frame(&view, 75, 5000, 5100) == 72);
     pet_p4_behavior_presented_video_frame(&view, 73, 6500);
     assert(pet_p4_behavior_select_video(&view, &catalog, "idle", 2, 6600, true) == 0);
     pet_p4_behavior_presented_video_frame(&view, 74, 6650);
@@ -85,7 +87,7 @@ int main(void) {
     assert(!view.play_video_once);
     assert(pet_p4_behavior_video_target_frame(&view, 75, 5000, 250) == 0);
     pet_p4_behavior_presented_video_frame(&view, 0, 250);
-    assert(pet_p4_behavior_video_target_frame(&view, 75, 5000, 5200) == 1);
+    assert(pet_p4_behavior_video_target_frame(&view, 75, 5000, 5200) == 74);
     pet_p4_behavior_presented_video_frame(&view, 73, 6550);
     assert(pet_p4_behavior_video_target_frame(&view, 75, 5000, 6600) == 74);
     pet_p4_behavior_presented_video_frame(&view, 74, 6610);

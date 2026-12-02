@@ -1594,6 +1594,9 @@ def test_p4_behavior_rotates_native_families_without_per_frame_manifest_parsing(
     assert "PET_P4_TOUCH_REACTION_MAX_MS" not in touch
     assert "playback_duration_ms = asset.duration_ms" in renderer
     assert "pet_p4_behavior_video_target_frame" in renderer
+    # Frame selection follows the clip clock; a slow decoder drops frames, never stretches the clip.
+    assert "presented + 1" not in behavior
+    assert "return elapsed >= duration_ms ? frames - 1 : (int)(elapsed * (uint64_t)frames / duration_ms);" in behavior
     assert "behavior->first_video_frame_ms" in behavior
     assert "pet_p4_behavior_presented_video_frame" in renderer
     assert "cJSON_Parse" not in renderer
