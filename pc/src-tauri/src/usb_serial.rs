@@ -295,11 +295,64 @@ const P4_RAW_ASSET_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 pub const APPEARANCE_SYNC_CANCELLED_ERROR: &str = "形象素材传输已中断";
 const P4_APPEARANCE_WIDTH: u32 = 640;
 const P4_APPEARANCE_HEIGHT: u32 = 480;
+// Built-in appearance profile. The factory pack (16 clips of 10-15 s) already fills
+// 97% of an appearance slot at 15 fps, so it stays pinned to firmware/factory-config.json.
 const P4_APPEARANCE_FPS: u32 = 15;
 const P4_APPEARANCE_MAX_FRAMES: u32 = 225;
 const P4_APPEARANCE_H264_CRF: u32 = 27;
 const P4_READY_DIR_NAME: &str = "p4-ready";
 const P4_READY_PROFILE_VERSION: u32 = 9;
+// Generated/imported appearances: provider clips are 24 fps. The frame cap matches the
+// firmware catalog limit (PET_P4_ASSET_CATALOG_MAX_FRAMES 320), so firmware that predates
+// the 33 ms render interval still accepts these packs.
+const P4_CUSTOM_APPEARANCE_FPS: u32 = 24;
+const P4_CUSTOM_APPEARANCE_MAX_FRAMES: u32 = 320;
+const P4_CUSTOM_READY_PROFILE_VERSION: u32 = 10;
+// Appearance slot is 0x880000 bytes with a 4 KiB header; keep 0.5 MiB spare.
+const P4_RAW_PACK_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
+// Firmware PET_P4_ASSET_CACHE_MAX_FILE_BYTES: one clip must fit one PSRAM cache slot.
+const P4_CLIP_STREAM_MAX_BYTES: u32 = 2 * 1024 * 1024;
+// Lower sampling ceiling used when a 24 fps pack would not fit the slot.
+const P4_CUSTOM_FALLBACK_SAMPLING_FPS: u32 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct P4ReadyProfile {
+    version: u32,
+    fps: u32,
+    max_frames: u32,
+}
+
+const P4_BUILTIN_READY_PROFILE: P4ReadyProfile = P4ReadyProfile {
+    version: P4_READY_PROFILE_VERSION,
+    fps: P4_APPEARANCE_FPS,
+    max_frames: P4_APPEARANCE_MAX_FRAMES,
+};
+const P4_CUSTOM_READY_PROFILE: P4ReadyProfile = P4ReadyProfile {
+    version: P4_CUSTOM_READY_PROFILE_VERSION,
+    fps: P4_CUSTOM_APPEARANCE_FPS,
+    max_frames: P4_CUSTOM_APPEARANCE_MAX_FRAMES,
+};
+
+impl P4ReadyProfile {
+    fn for_appearance_dir(appearance_dir: &Path) -> Self {
+        match appearance_dir.file_name().and_then(|name| name.to_str()) {
+            Some("builtin-terrier" | "terrier-clips") => P4_BUILTIN_READY_PROFILE,
+            _ => P4_CUSTOM_READY_PROFILE,
+        }
+    }
+
+    fn id(self) -> String {
+        format!(
+            "v{}-{}x{}-{}fps-{}f-h264-crf{}",
+            self.version,
+            P4_APPEARANCE_WIDTH,
+            P4_APPEARANCE_HEIGHT,
+            self.fps,
+            self.max_frames,
+            P4_APPEARANCE_H264_CRF
+        )
+    }
+}
 const P4_APPEARANCE_AUDIO_MAX_BYTES: usize = 1024 * 1024;
 // Keep the logical raw chunk bounded so each checksum/ACK retry stays cheap.
 // The physical CH343 write must still be paced below because this link has no
@@ -8249,22 +8302,6 @@ pub struct PreparedP4Appearance {
     pub byte_count: u64,
 }
 
-fn p4_ready_profile_id() -> &'static str {
-    static PROFILE: OnceLock<String> = OnceLock::new();
-    PROFILE
-        .get_or_init(|| {
-            format!(
-                "v{}-{}x{}-{}fps-{}f-h264-crf{}",
-                P4_READY_PROFILE_VERSION,
-                P4_APPEARANCE_WIDTH,
-                P4_APPEARANCE_HEIGHT,
-                P4_APPEARANCE_FPS,
-                P4_APPEARANCE_MAX_FRAMES,
-                P4_APPEARANCE_H264_CRF
-            )
-        })
-        .as_str()
-}
 
 fn p4_ready_prepare_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -8274,7 +8311,7 @@ fn p4_ready_prepare_lock() -> &'static Mutex<()> {
 fn p4_ready_profile_root(appearance_dir: &Path) -> PathBuf {
     appearance_dir
         .join(P4_READY_DIR_NAME)
-        .join(p4_ready_profile_id())
+        .join(P4ReadyProfile::for_appearance_dir(appearance_dir).id())
 }
 
 fn p4_ready_asset_path(profile_root: &Path, device_path: &str) -> Result<PathBuf, String> {
@@ -8292,6 +8329,7 @@ fn p4_ready_asset_path(profile_root: &Path, device_path: &str) -> Result<PathBuf
 }
 
 fn prepared_p4_summary(
+    profile: P4ReadyProfile,
     assets: &[AppearanceAssetEntry],
     pack_id: String,
 ) -> Result<PreparedP4Appearance, String> {
@@ -8308,7 +8346,7 @@ fn prepared_p4_summary(
         Ok::<u64, String>(total.saturating_add(size))
     })?;
     Ok(PreparedP4Appearance {
-        profile: p4_ready_profile_id().to_string(),
+        profile: profile.id(),
         pack_id,
         file_count: u32::try_from(assets.len())
             .map_err(|_| "P4 ready pack contains too many files".to_string())?,
@@ -8318,12 +8356,13 @@ fn prepared_p4_summary(
 
 fn p4_ready_manifest(
     profile_root: &Path,
+    profile: P4ReadyProfile,
 ) -> Result<serde_json::Value, String> {
     let manifest_path = profile_root.join("p4").join("manifest.json");
     let manifest_bytes = std::fs::read(&manifest_path).map_err(|error| {
         format!(
             "P4 ready pack is missing for profile {}: {} ({})",
-            p4_ready_profile_id(),
+            profile.id(),
             manifest_path.display(),
             error
         )
@@ -8338,11 +8377,11 @@ fn p4_ready_manifest(
         || manifest.get("height").and_then(|value| value.as_u64())
             != Some(u64::from(P4_APPEARANCE_HEIGHT))
         || manifest.get("fps").and_then(|value| value.as_u64())
-            != Some(u64::from(P4_APPEARANCE_FPS))
+            != Some(u64::from(profile.fps))
     {
         return Err(format!(
             "P4 ready manifest does not match profile {}",
-            p4_ready_profile_id()
+            profile.id()
         ));
     }
 
@@ -8350,16 +8389,20 @@ fn p4_ready_manifest(
 }
 
 pub(crate) fn prepared_p4_pack_identity(appearance_dir: &Path) -> Result<String, String> {
-    let manifest = p4_ready_manifest(&p4_ready_profile_root(appearance_dir))?;
+    let manifest = p4_ready_manifest(
+        &p4_ready_profile_root(appearance_dir),
+        P4ReadyProfile::for_appearance_dir(appearance_dir),
+    )?;
     manifest["packId"].as_str().filter(|id| id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()))
         .map(str::to_owned).ok_or_else(|| "形象素材缺少有效的设备版本标识，请重新保存或导入。".to_owned())
 }
 
 fn load_p4_pack_from_profile_root(
     profile_root: &Path,
+    profile: P4ReadyProfile,
 ) -> Result<(Vec<AppearanceAssetEntry>, PreparedP4Appearance), String> {
     let manifest_path = profile_root.join("p4").join("manifest.json");
-    let manifest = p4_ready_manifest(profile_root)?;
+    let manifest = p4_ready_manifest(profile_root, profile)?;
     let families = manifest
         .get("families")
         .and_then(|value| value.as_array())
@@ -8390,7 +8433,7 @@ fn load_p4_pack_from_profile_root(
         let frame_count = family
             .get("frames")
             .and_then(|value| value.as_u64())
-            .filter(|value| *value > 0 && *value <= u64::from(P4_APPEARANCE_MAX_FRAMES))
+            .filter(|value| *value > 0 && *value <= u64::from(profile.max_frames))
             .ok_or_else(|| format!("P4 ready family {family_name} has an invalid frame count"))?;
         let expected_stream_bytes = family
             .get("streamBytes")
@@ -8400,7 +8443,7 @@ fn load_p4_pack_from_profile_root(
         let family_fps = family
             .get("fps")
             .and_then(|value| value.as_u64())
-            .filter(|value| *value > 0 && *value <= u64::from(P4_APPEARANCE_FPS))
+            .filter(|value| *value > 0 && *value <= u64::from(profile.fps))
             .ok_or_else(|| format!("P4 ready family {family_name} has an invalid fps"))?;
         let frame_duration_ms = family
             .get("frameDurationMs")
@@ -8489,15 +8532,18 @@ fn load_p4_pack_from_profile_root(
             "P4 ready pack checksum mismatch: manifest={pack_id} computed={computed_pack_id}"
         ));
     }
-    let summary = prepared_p4_summary(&assets, pack_id)?;
+    let summary = prepared_p4_summary(profile, &assets, pack_id)?;
     Ok((assets, summary))
 }
 
 fn load_prepared_p4_appearance_pack(
     appearance_dir: &Path,
 ) -> Result<Vec<AppearanceAssetEntry>, String> {
-    load_p4_pack_from_profile_root(&p4_ready_profile_root(appearance_dir))
-        .map(|(assets, _)| assets)
+    load_p4_pack_from_profile_root(
+        &p4_ready_profile_root(appearance_dir),
+        P4ReadyProfile::for_appearance_dir(appearance_dir),
+    )
+    .map(|(assets, _)| assets)
         .map_err(|error| {
             format!(
                 "{error}. Re-save or re-import this appearance so Pet Manager can prepare it before device transfer"
@@ -8508,16 +8554,22 @@ fn load_prepared_p4_appearance_pack(
 pub(crate) fn prepared_p4_lan_files(
     appearance_dir: &Path,
 ) -> Result<(PreparedP4Appearance, Vec<(String, PathBuf)>), String> {
-    let (assets, prepared) = load_p4_pack_from_profile_root(&p4_ready_profile_root(appearance_dir))
-        .map_err(|_| "设备素材未准备好，请在形象画廊重新保存或导入形象。")?;
+    let (assets, prepared) = load_p4_pack_from_profile_root(
+        &p4_ready_profile_root(appearance_dir),
+        P4ReadyProfile::for_appearance_dir(appearance_dir),
+    )
+    .map_err(|_| "设备素材未准备好，请在形象画廊重新保存或导入形象。")?;
     Ok((prepared, assets.into_iter().map(|asset| (asset.device_path, asset.source_path)).collect()))
 }
 
 pub fn inspect_prepared_p4_appearance(
     appearance_dir: &Path,
 ) -> Result<PreparedP4Appearance, String> {
-    load_p4_pack_from_profile_root(&p4_ready_profile_root(appearance_dir))
-        .map(|(_, prepared)| prepared)
+    load_p4_pack_from_profile_root(
+        &p4_ready_profile_root(appearance_dir),
+        P4ReadyProfile::for_appearance_dir(appearance_dir),
+    )
+    .map(|(_, prepared)| prepared)
 }
 
 pub fn prepared_p4_requires_system_cues(appearance_dir: &Path) -> Result<bool, String> {
@@ -8552,20 +8604,25 @@ pub fn prepare_p4_appearance(
     let ready_base = appearance_dir.join(P4_READY_DIR_NAME);
     std::fs::create_dir_all(&ready_base)
         .map_err(|error| format!("create P4 ready directory failed: {error}"))?;
+    let profile = P4ReadyProfile::for_appearance_dir(appearance_dir);
     let final_root = p4_ready_profile_root(appearance_dir);
-    let existing_is_valid = load_p4_pack_from_profile_root(&final_root).is_ok();
-    let staging = tempfile::Builder::new()
+    let existing_is_valid = load_p4_pack_from_profile_root(&final_root, profile).is_ok();
+    let ffmpeg = crate::codex_import::resolve_ffmpeg()?;
+    let mut staging = tempfile::Builder::new()
         .prefix(".prepare-")
         .tempdir_in(&ready_base)
         .map_err(|error| format!("create P4 ready staging directory failed: {error}"))?;
-    let ffmpeg = crate::codex_import::resolve_ffmpeg()?;
-    stage_p4_appearance_pack_with_exporter(
-        families,
-        appearance_dir,
-        app_data_dir,
-        staging.path(),
-        |input, output| {
-            if existing_is_valid {
+    let mut sampling_fps = profile.fps;
+    let prepared = loop {
+        let reuse_cache = existing_is_valid && sampling_fps == profile.fps;
+        stage_p4_appearance_pack_with_exporter(
+            profile,
+            families,
+            appearance_dir,
+            app_data_dir,
+            staging.path(),
+            |input, output| {
+            if reuse_cache {
                 if let Ok(relative) = output.strip_prefix(staging.path()) {
                     let cached = final_root.join(relative);
                     if cached.is_file() {
@@ -8585,6 +8642,7 @@ pub fn prepare_p4_appearance(
                                     probe_video_duration_ms(&ffmpeg, input),
                                 ) {
                                     return p4_exported_stream(
+                                        profile,
                                         duration_ms,
                                         stream.frames,
                                         stream.stream_bytes,
@@ -8596,12 +8654,32 @@ pub fn prepare_p4_appearance(
                     }
                 }
             }
-            export_p4_h264_stream(&ffmpeg, input, output)
-        },
-    )?;
-    let (_, prepared) = load_p4_pack_from_profile_root(staging.path())?;
+            export_p4_h264_stream(&ffmpeg, input, output, profile, sampling_fps)
+            },
+        )?;
+        let (staged_assets, prepared) = load_p4_pack_from_profile_root(staging.path(), profile)?;
+        if p4_pack_fits_device_slot(&staged_assets, profile)?
+            || sampling_fps <= P4_CUSTOM_FALLBACK_SAMPLING_FPS
+        {
+            break prepared;
+        }
+        // A 24 fps pack that would overflow one appearance slot is re-sampled at 15 fps
+        // from the same local MP4s (no regeneration, no provider call).
+        eprintln!(
+            "[p4-ready] {} pack is {} bytes, over the {} byte slot budget; re-sampling at {} fps",
+            profile.id(),
+            prepared.byte_count,
+            P4_RAW_PACK_BUDGET_BYTES,
+            P4_CUSTOM_FALLBACK_SAMPLING_FPS
+        );
+        sampling_fps = P4_CUSTOM_FALLBACK_SAMPLING_FPS;
+        staging = tempfile::Builder::new()
+            .prefix(".prepare-")
+            .tempdir_in(&ready_base)
+            .map_err(|error| format!("create P4 ready staging directory failed: {error}"))?;
+    };
 
-    if let Ok((_, existing)) = load_p4_pack_from_profile_root(&final_root) {
+    if let Ok((_, existing)) = load_p4_pack_from_profile_root(&final_root, profile) {
         if existing.pack_id == prepared.pack_id {
             return Ok(existing);
         }
@@ -8955,16 +9033,41 @@ fn probe_video_duration_ms(ffmpeg: &str, input: &Path) -> Result<u64, String> {
     Ok(duration_us.div_ceil(1000))
 }
 
-fn p4_sampling_fps(duration_ms: u64) -> f64 {
+fn p4_sampling_fps(profile: P4ReadyProfile, sampling_fps: u32, duration_ms: u64) -> f64 {
+    let ceiling = f64::from(sampling_fps.min(profile.fps));
     if duration_ms == 0 {
-        return f64::from(P4_APPEARANCE_FPS);
+        return ceiling;
     }
-    (f64::from(P4_APPEARANCE_MAX_FRAMES) * 1000.0 / duration_ms as f64)
-        .min(f64::from(P4_APPEARANCE_FPS))
+    (f64::from(profile.max_frames) * 1000.0 / duration_ms as f64)
+        .min(ceiling)
         .max(0.01)
 }
 
+/// True when the staged pack plus the raw-slot header fits one appearance slot budget.
+fn p4_pack_fits_device_slot(
+    assets: &[AppearanceAssetEntry],
+    profile: P4ReadyProfile,
+) -> Result<bool, String> {
+    if profile == P4_BUILTIN_READY_PROFILE {
+        return Ok(true);
+    }
+    let mut bytes = 0u64;
+    for asset in assets {
+        let len = std::fs::metadata(&asset.source_path)
+            .map_err(|error| format!("stat P4 ready asset failed {}: {error}", asset.source_path.display()))?
+            .len();
+        if asset.kind == "p4-h264" && len > u64::from(P4_CLIP_STREAM_MAX_BYTES) {
+            return Ok(false);
+        }
+        if asset.kind != "p4-manifest" {
+            bytes = bytes.saturating_add(len);
+        }
+    }
+    Ok(bytes <= P4_RAW_PACK_BUDGET_BYTES)
+}
+
 fn p4_exported_stream(
+    profile: P4ReadyProfile,
     duration_ms: u64,
     frames: u32,
     stream_bytes: u32,
@@ -8975,7 +9078,7 @@ fn p4_exported_stream(
     let frame_count = u64::from(frames);
     let frame_duration_ms = duration_ms.max(1).div_ceil(frame_count);
     let fallback_fps =
-        ((1000 + frame_duration_ms / 2) / frame_duration_ms).clamp(1, u64::from(P4_APPEARANCE_FPS));
+        ((1000 + frame_duration_ms / 2) / frame_duration_ms).clamp(1, u64::from(profile.fps));
     Ok(P4ExportedStream {
         frames,
         stream_bytes,
@@ -9368,6 +9471,7 @@ fn collect_p4_asset_pack(
 }
 
 fn stage_p4_appearance_pack_with_exporter<F>(
+    profile: P4ReadyProfile,
     families: &[serde_json::Value],
     appearance_dir: &Path,
     app_data_dir: &Path,
@@ -9457,7 +9561,7 @@ where
         &specs,
         P4_APPEARANCE_WIDTH,
         P4_APPEARANCE_HEIGHT,
-        P4_APPEARANCE_FPS,
+        profile.fps,
     )
 }
 
@@ -9475,6 +9579,8 @@ fn export_p4_h264_stream(
     ffmpeg: &str,
     input: &Path,
     output: &Path,
+    profile: P4ReadyProfile,
+    sampling_fps: u32,
 ) -> Result<P4ExportedStream, String> {
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -9492,8 +9598,8 @@ fn export_p4_h264_stream(
         output,
         P4_APPEARANCE_WIDTH,
         P4_APPEARANCE_HEIGHT,
-        p4_sampling_fps(duration_ms),
-        P4_APPEARANCE_MAX_FRAMES,
+        p4_sampling_fps(profile, sampling_fps, duration_ms),
+        profile.max_frames,
         encoder,
     );
     let result = crate::command_for_host(ffmpeg)
@@ -9527,7 +9633,7 @@ fn export_p4_h264_stream(
             String::from_utf8_lossy(&decode.stderr).trim()
         ));
     }
-    p4_exported_stream(duration_ms, stream.frames, stream.stream_bytes)
+    p4_exported_stream(profile, duration_ms, stream.frames, stream.stream_bytes)
 }
 fn appearance_asset_chunk_delay(encoded_len: usize) -> Duration {
     let transfer_ms = ((encoded_len as u64) * 1000)
@@ -9803,7 +9909,7 @@ mod tests {
         let tmp=tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("done.mp4"),b"video").unwrap();
         let build=|family:serde_json::Value, name:&str| {
-            let assets=stage_p4_appearance_pack_with_exporter(&[family],tmp.path(),tmp.path(),&tmp.path().join(name),|_, output| {
+            let assets=stage_p4_appearance_pack_with_exporter(P4_BUILTIN_READY_PROFILE,&[family],tmp.path(),tmp.path(),&tmp.path().join(name),|_, output| {
                 std::fs::write(output,b"stream").unwrap();
                 Ok(P4ExportedStream{frames:1,stream_bytes:6,fps:15,frame_duration_ms:67,duration_ms:67})
             }).unwrap();
@@ -11523,7 +11629,13 @@ manager.activate_memory_test_connection();
         );
         let temp = tempfile::tempdir().expect("create smoke output directory");
         let output = temp.path().join("platform.h264");
-        let exported = export_p4_h264_stream(&ffmpeg, &input, &output)
+        let exported = export_p4_h264_stream(
+            &ffmpeg,
+            &input,
+            &output,
+            P4_CUSTOM_READY_PROFILE,
+            P4_CUSTOM_APPEARANCE_FPS,
+        )
             .expect("platform H.264 output must survive P4 structural and decode validation");
         assert!(exported.frames > 0);
         assert!(exported.stream_bytes > 0);
@@ -11538,18 +11650,112 @@ manager.activate_memory_test_connection();
 
     #[test]
     fn p4_long_clips_sample_the_full_timeline_without_growing_the_pack() {
-        assert_eq!(p4_sampling_fps(1_000), f64::from(P4_APPEARANCE_FPS));
-        let full_speed_sampling_fps = p4_sampling_fps(15_000);
+        let builtin = P4_BUILTIN_READY_PROFILE;
+        assert_eq!(p4_sampling_fps(builtin, builtin.fps, 1_000), f64::from(P4_APPEARANCE_FPS));
+        let full_speed_sampling_fps = p4_sampling_fps(builtin, builtin.fps, 15_000);
         assert_eq!(full_speed_sampling_fps, f64::from(P4_APPEARANCE_FPS));
-        let capped_sampling_fps = p4_sampling_fps(20_000);
+        let capped_sampling_fps = p4_sampling_fps(builtin, builtin.fps, 20_000);
         assert!((capped_sampling_fps - 11.25).abs() < 0.000_001);
 
-        let exported = p4_exported_stream(15_000, 225, 750_000).unwrap();
+        let exported = p4_exported_stream(builtin, 15_000, 225, 750_000).unwrap();
         assert_eq!(exported.frames, P4_APPEARANCE_MAX_FRAMES);
         assert_eq!(exported.stream_bytes, 750_000);
         assert_eq!(exported.fps, 15);
         assert_eq!(exported.frame_duration_ms, 67);
         assert_eq!(exported.duration_ms, 15_000);
+    }
+
+    #[test]
+    fn custom_appearances_sample_at_24_fps_within_the_firmware_frame_catalog() {
+        let custom = P4_CUSTOM_READY_PROFILE;
+        assert_eq!(custom.id(), "v10-640x480-24fps-320f-h264-crf27");
+        // Provider clips are 24 fps and 5 s: sampled 1:1, 121 frames, no duplicate frames.
+        assert_eq!(p4_sampling_fps(custom, custom.fps, 5_040), 24.0);
+        // The 15 s ceiling still fits 320 frames at 21.3 fps; longer clips lower the rate.
+        assert!((p4_sampling_fps(custom, custom.fps, 15_000) - 320.0 / 15.0).abs() < 1e-9);
+        assert!((p4_sampling_fps(custom, custom.fps, 20_000) - 16.0).abs() < 1e-9);
+        // The 15 fps fallback rung never samples above its own ceiling.
+        assert_eq!(p4_sampling_fps(custom, P4_CUSTOM_FALLBACK_SAMPLING_FPS, 5_040), 15.0);
+        // Never above the firmware catalog (PET_P4_ASSET_CATALOG_MAX_FRAMES 320).
+        assert!(custom.max_frames <= 320);
+
+        let exported = p4_exported_stream(custom, 5_040, 121, 600_000).unwrap();
+        assert_eq!(exported.fps, 24);
+        assert_eq!(exported.frame_duration_ms, 42);
+        assert_eq!(exported.duration_ms, 5_040);
+    }
+
+    #[test]
+    fn profile_follows_the_appearance_directory_and_keeps_the_builtin_pack_unchanged() {
+        for name in ["builtin-terrier", "terrier-clips"] {
+            let dir = Path::new("data").join("custom-appearances").join(name);
+            assert_eq!(P4ReadyProfile::for_appearance_dir(&dir), P4_BUILTIN_READY_PROFILE);
+            assert_eq!(
+                P4ReadyProfile::for_appearance_dir(&dir).id(),
+                "v9-640x480-15fps-225f-h264-crf27"
+            );
+        }
+        let custom = Path::new("data").join("custom-appearances").join("04d21795");
+        assert_eq!(P4ReadyProfile::for_appearance_dir(&custom), P4_CUSTOM_READY_PROFILE);
+        // Different profile directories: an old v9 pack is never read as the 24 fps pack,
+        // and it is not deleted either (the next prepare creates the v10 directory beside it).
+        assert_ne!(
+            p4_ready_profile_root(&custom),
+            custom.join(P4_READY_DIR_NAME).join("v9-640x480-15fps-225f-h264-crf27")
+        );
+    }
+
+    #[test]
+    fn manifests_are_validated_against_their_own_profile_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("p4-ready").join("probe");
+        std::fs::create_dir_all(root.join("p4")).unwrap();
+        let manifest = |fps: u32| {
+            serde_json::json!({
+                "format": "p4-h264-v1", "codec": "h264", "container": "annex-b",
+                "width": 640, "height": 480, "fps": fps, "families": [],
+            })
+        };
+        for (profile, good, bad) in [
+            (P4_CUSTOM_READY_PROFILE, 24u32, 15u32),
+            (P4_BUILTIN_READY_PROFILE, 15, 24),
+        ] {
+            std::fs::write(root.join("p4/manifest.json"), manifest(good).to_string()).unwrap();
+            assert!(p4_ready_manifest(&root, profile).is_ok());
+            std::fs::write(root.join("p4/manifest.json"), manifest(bad).to_string()).unwrap();
+            assert!(p4_ready_manifest(&root, profile).is_err());
+        }
+    }
+
+    #[test]
+    fn oversized_custom_packs_are_detected_before_device_transfer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let build = |name: &str, stream_len: usize, clips: usize| {
+            let root = tmp.path().join(name);
+            let families: Vec<_> = (0..clips)
+                .map(|i| serde_json::json!({"family": format!("f{i}"), "ok": true}))
+                .collect();
+            let appearance = tmp.path().join(format!("src-{name}"));
+            let data = tmp.path().join(format!("data-{name}"));
+            std::fs::create_dir_all(&appearance).unwrap();
+            std::fs::create_dir_all(&data).unwrap();
+            for i in 0..clips {
+                std::fs::write(appearance.join(format!("f{i}.mp4")), format!("source-{i}")).unwrap();
+            }
+            let assets = stage_p4_appearance_pack_with_exporter(
+                P4_CUSTOM_READY_PROFILE, &families, &appearance, &data, &root,
+                |_, output| {
+                    std::fs::write(output, vec![7u8; stream_len]).unwrap();
+                    Ok(P4ExportedStream { frames: 120, stream_bytes: stream_len as u32, fps: 24, frame_duration_ms: 42, duration_ms: 5_040 })
+                },
+            ).unwrap();
+            assets
+        };
+        // 11 x 700 KB = 7.3 MiB: fits. 11 x 800 KB = 8.4 MiB: over the 8 MiB budget.
+        assert!(p4_pack_fits_device_slot(&build("small", 700_000, 11), P4_CUSTOM_READY_PROFILE).unwrap());
+        assert!(!p4_pack_fits_device_slot(&build("big", 800_000, 11), P4_CUSTOM_READY_PROFILE).unwrap());
+        // One clip above the firmware's 2 MiB cache slot is rejected on its own.
+        assert!(!p4_pack_fits_device_slot(&build("clip", 2 * 1024 * 1024 + 1, 1), P4_CUSTOM_READY_PROFILE).unwrap());
     }
 
     #[test]
@@ -11843,6 +12049,7 @@ manager.activate_memory_test_connection();
         ];
 
         let assets = stage_p4_appearance_pack_with_exporter(
+            P4_BUILTIN_READY_PROFILE,
             &families,
             &appearance_dir,
             &app_data_dir,
@@ -11898,6 +12105,7 @@ manager.activate_memory_test_connection();
         let export_count = std::cell::Cell::new(0u32);
 
         let assets = stage_p4_appearance_pack_with_exporter(
+            P4_BUILTIN_READY_PROFILE,
             &families,
             &appearance_dir,
             &app_data_dir,
