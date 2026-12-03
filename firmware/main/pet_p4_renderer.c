@@ -72,6 +72,7 @@
 #include "pet_p4_rgb565_blend.h"
 #include "pet_p4_rgb565_rotate.h"
 #include "pet_p4_h264_pack_word.h"
+#include "pet_p4_fade.h"
 #include "pet_p4_miniapp.h"
 #if PET_SERVICE_BRIDGE_ENABLED
 #include "pet_p4_app_host.h"
@@ -304,6 +305,11 @@ static bool g_logged_ppa_fallback;
 static char g_decoder_fs_path[80];
 static char g_rendered_family[PET_P4_ASSET_FAMILY_MAX];
 static pet_p4_behavior_t g_behavior;
+/* Cross-fade state: snapshot buffer holds the last good pet frame (640×480×2 B
+ * in PSRAM). g_fade tracks the state machine; g_fade_prev_valid gates capture. */
+static pet_fade_t g_fade;
+static uint16_t *g_fade_buf;
+static bool g_fade_prev_valid;
 static EXT_RAM_BSS_ATTR pet_p4_miniapp_sprite_pack_t g_miniapp_sprites;
 // Only the main render task uses these snapshots. Keep large views off its
 // bounded stack; package/legacy media rendering shares one snapshot per frame.
@@ -2681,6 +2687,8 @@ void pet_p4_renderer_reset_playback(void) {
   cancel_pending_asset_prepares();
   g_last_native_valid = false;
   pet_p4_behavior_init(&g_behavior);
+  pet_fade_reset(&g_fade);
+  g_fade_prev_valid = false;
 #if PET_P4_H264_PREFETCH
   (void)h264_prefetch_reset();
 #else
@@ -3472,6 +3480,16 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
     }
   }
 #endif
+  /* Cross-fade: detect clip switch and snapshot the current framebuffer.
+   * Only for the main-pet path; conversation-video overrides (track_selected_asset=false)
+   * skip this so the talking/listening clip never gets a dissolve transition. */
+  if (track_selected_asset) {
+    if (pet_fade_observe(&g_fade, fs_path, asset.selection_ms,
+                         asset.play_once, g_fade_prev_valid)
+        && g_fade_buf && g_framebuffer) {
+      memcpy(g_fade_buf, g_framebuffer, PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t));
+    }
+  }
   if (!stream) {
     if (g_asset_cache_pending) return false;
     if (!g_logged_asset_failure) {
@@ -3532,6 +3550,16 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
       g_logged_asset = true;
     }
     note_asset_decode_success();
+    /* Cross-fade: for H264 clips, start and apply the fade the same way as MJPEG.
+     * On a codec restart frame == 0 so the state machine arms and fires normally. */
+    pet_fade_presented(&g_fade, (uint64_t)now_ms);
+    {
+      uint8_t fade_weight8 = 0;
+      if (g_fade_buf && g_framebuffer && pet_fade_weight(&g_fade, (uint64_t)now_ms, &fade_weight8)) {
+        unsigned w5 = pet_fade_alpha5(fade_weight8);
+        pet_fade_blend_rows(g_framebuffer, g_fade_buf, (size_t)PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT, w5);
+      }
+    }
     if (track_selected_asset) *presented_frame = frame;
 #if PET_P4_H264_PREFETCH
     *prefetched_tail = frame == asset.frames - 1;
@@ -3643,6 +3671,13 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
   scale_asset_frame_to_display(src_w, src_h, decoded_stride);
   pet_p4_render_trace_add(&g_render_trace.scale_us,
     elapsed_us_clamped(scale_started_us, esp_timer_get_time()));
+  /* Cross-fade: start the timer on the first presented new frame, then blend. */
+  pet_fade_presented(&g_fade, (uint64_t)now_ms);
+  uint8_t fade_weight8 = 0;
+  if (g_fade_buf && g_framebuffer && pet_fade_weight(&g_fade, (uint64_t)now_ms, &fade_weight8)) {
+    unsigned w5 = pet_fade_alpha5(fade_weight8);
+    pet_fade_blend_rows(g_framebuffer, g_fade_buf, (size_t)PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT, w5);
+  }
   if (!g_logged_asset || strcmp(g_rendered_family, asset.family) != 0) {
     ESP_LOGD(TAG, "rendering P4 family=%s asset=%s", asset.family, asset.path);
     snprintf(g_rendered_family, sizeof(g_rendered_family), "%s", asset.family);
@@ -7598,6 +7633,14 @@ esp_err_t pet_p4_renderer_init(void) {
     }
     if (!g_framebuffer) g_framebuffer = (uint16_t *) heap_caps_malloc(PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t), MALLOC_CAP_8BIT);
   }
+  if (!g_fade_buf) {
+    /* Cross-fade snapshot buffer: one full logical frame in PSRAM. Best-effort;
+     * the fade feature degrades gracefully when memory is tight. */
+    g_fade_buf = (uint16_t *) heap_caps_malloc(
+      PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t),
+      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+    );
+  }
   renderer_init_native_buffers();
   if (!g_jpeg_input) {
     jpeg_decode_memory_alloc_cfg_t input_mem_cfg = {
@@ -7931,6 +7974,7 @@ esp_err_t pet_p4_renderer_render(
   if(strcmp(page,"main")) {
     g_main_appearance_ready=false;
     pet_compact_underlay_forget(&g_main_compact_underlay);
+    pet_fade_cancel(&g_fade); g_fade_prev_valid = false;
   }
   pet_p4_render_trace_begin(&g_render_trace, ++g_render_trace_frame, page);
 #if PET_P4_HAS_BLE
@@ -7984,6 +8028,7 @@ esp_err_t pet_p4_renderer_render(
     g_main_appearance_ready = false;
     pet_compact_underlay_forget(&g_main_compact_underlay);
     g_last_realtime_conversation = realtime_mode;
+    pet_fade_cancel(&g_fade); g_fade_prev_valid = false;
   }
   const bool approval_visible = state && pet_p4_state_approval_pending(state, now_ms);
   const bool approval_changed = approval_visible != g_last_approval_visible;
@@ -8011,6 +8056,7 @@ esp_err_t pet_p4_renderer_render(
 #if PET_P4_HAS_BLE
     g_last_voice_notice_visible = voice_notice_visible;
 #endif
+    pet_fade_cancel(&g_fade); g_fade_prev_valid = false;
   }
 #if PET_P4_EVENTS
   if (!strcmp(page,PET_ALARM_PAGE)) {
@@ -8052,6 +8098,7 @@ esp_err_t pet_p4_renderer_render(
     bool drew_asset = component_media_idle
       && render_asset_pet_frame(state, view, now_ms, &presented_video_frame, &prefetched_tail);
     if(drew_asset)g_main_appearance_ready=true;
+    if(drew_asset)g_fade_prev_valid=true;
     if(!component_media_idle)g_asset_cache_pending=true;
     /* A queued prepare is not a missing/bad asset. Keep the last logical pixels
      * while continuing all live overlays and the normal unchanged-frame gate. */
