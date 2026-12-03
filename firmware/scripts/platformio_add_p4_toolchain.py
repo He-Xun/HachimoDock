@@ -120,4 +120,16 @@ if toolchain_dir:
     for candidate in candidates:
         if os.path.isdir(candidate):
             env.PrependENVPath("PATH", candidate)
+            # Also update os.environ so that CMake-generated .bat/.sh scripts
+            # (ldgen.py, linker wrappers) can find riscv32-esp-elf-objdump
+            # and friends without requiring any external PATH setup.
+            os.environ["PATH"] = candidate + os.pathsep + os.environ.get("PATH", "")
             break
+
+# For the v1 environment, also expose the linker shim directory so that
+# ldgen and any post-cmake subprocess can locate the compatible ld binary.
+if env["PIOENV"] == "esp32_p4_wifi6_system_settings_v1":
+    linker_dir = os.environ.get("PET_P4_PRE_V3_LINKER_DIR", "")
+    if linker_dir and os.path.isdir(linker_dir):
+        env.PrependENVPath("PATH", linker_dir)
+        os.environ["PATH"] = linker_dir + os.pathsep + os.environ.get("PATH", "")
