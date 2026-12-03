@@ -129,3 +129,21 @@ int main(void) {
     return 0;
 }
 ''', 'catchup_pipeline')
+
+def test_a_job_decodes_at_most_the_configured_number_of_frames(tmp_path):
+    compile_run(tmp_path, r"""
+#include <assert.h>
+#include "pet_p4_h264_timeline.h"
+
+int main(void) {
+    /* 6 is the shipped bound (r321-early-offer): cap 2 was measured and rejected
+     * (speed traded for a little smoothness the model wall cannot pay back). */
+    assert(PET_H264_CATCHUP_MAX_DECODES == 6U);
+    /* 1 s into a 2 s, 20 frame clip the screen is fresh and frame 1 is 9 frames late. */
+    pet_h264_timeline_t line = {.first_ms = 1000, .last_present_ms = 1980, .duration_ms = 2000, .frames = 20};
+    assert(pet_h264_timeline_skip_pack(&line, 1, 2000, 1));
+    assert(!pet_h264_timeline_skip_pack(&line, 2, 2000, PET_H264_CATCHUP_MAX_DECODES));
+    for (unsigned n = PET_H264_CATCHUP_MAX_DECODES; n < 40; ++n) assert(!pet_h264_timeline_skip_pack(&line, 2, 2000, n));
+    return 0;
+}
+""", 'catchup_cap')
