@@ -26,7 +26,6 @@ ble_desktop = os.environ.get("HACHIMI_BLE_DESKTOP", env.GetProjectOption("custom
 os.environ["HACHIMI_BLE_DESKTOP"] = ble_desktop
 env["ENV"]["HACHIMI_BLE_DESKTOP"] = ble_desktop
 env["ENV"]["PET_P4_CHIP_FAMILY"] = env.GetProjectOption("custom_p4_chip_family", "v1")
-env["ENV"]["PET_P4_H264_HOT_IRAM"] = env.GetProjectOption("custom_p4_h264_hot_iram", "0")
 env["ENV"]["PET_P4_LCD_PANEL_AUTO"] = env.GetProjectOption("custom_p4_lcd_panel_auto", "0")
 env["ENV"]["PET_P4_PROJECT_VER_OVERRIDE"] = env.GetProjectOption(
     "custom_p4_project_version", "0.7.57-p4"
