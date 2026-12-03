@@ -38,6 +38,14 @@ if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1")
   endif()
 endif()
 
+# The Wi-Fi 6 profiles link a private copy of tinyH264 (tools/h264_simd.cmake) and
+# execute from PSRAM. Keep the whole decode hot path in internal IRAM instead of
+# the 128 KiB L2 instruction cache shared with audio, LCD, Wi-Fi and WASM.
+set(h264_iram_fragment "")
+if("$ENV{PET_P4_SYSTEM_WIFI}" STREQUAL "1" AND "$ENV{PET_P4_H264_HOT_IRAM}" STREQUAL "1")
+  set(h264_iram_fragment "${CMAKE_CURRENT_LIST_DIR}/pet_p4_h264_iram.lf")
+endif()
+
 idf_component_register(
   SRCS
     "pet_p4_main.c"
@@ -153,6 +161,8 @@ idf_component_register(
     "."
   PRIV_INCLUDE_DIRS
     "${IDF_PATH}/components/spiffs/spiffs/src"
+  LDFRAGMENTS
+    ${h264_iram_fragment}
   REQUIRES
     ${settings_requires}
     hachi_wamr
