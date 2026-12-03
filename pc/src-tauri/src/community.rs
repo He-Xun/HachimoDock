@@ -1178,7 +1178,8 @@ mod tests {
         let prepared = crate::usb_serial::prepare_p4_appearance(&directory,local.path()).unwrap();
         let (wireless, files) = crate::usb_serial::prepared_p4_lan_files(&directory).unwrap();
         assert_eq!(wireless.pack_id, prepared.pack_id);
-        assert!(files.iter().any(|(name,path)| name.ends_with(".h264") && path.is_file()));
+        // Custom appearances are v11 MJPEG packs indexed as `p4/families/*.mjpg`.
+        assert!(files.iter().any(|(name, path)| name.ends_with(".mjpg") && path.is_file()));
         assert_eq!(crate::usb_serial::inspect_prepared_p4_appearance(&directory).unwrap().byte_count, prepared.byte_count);
     }
     #[test]

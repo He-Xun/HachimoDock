@@ -300,6 +300,10 @@ const P4_APPEARANCE_HEIGHT: u32 = 480;
 const P4_APPEARANCE_FPS: u32 = 15;
 const P4_APPEARANCE_MAX_FRAMES: u32 = 225;
 const P4_APPEARANCE_H264_CRF: u32 = 27;
+// MJPEG start point for custom appearances. Quality is a budget knob, not a
+// profile: the export loop walks the ladder below until one clip fits a PSRAM
+// cache slot and the whole pack fits one appearance partition.
+const P4_MJPEG_DEFAULT_QUALITY: u8 = 55;
 const P4_READY_DIR_NAME: &str = "p4-ready";
 const P4_READY_PROFILE_VERSION: u32 = 9;
 // Generated/imported appearances: provider clips are 24 fps. The frame cap matches the
@@ -307,7 +311,9 @@ const P4_READY_PROFILE_VERSION: u32 = 9;
 // the 33 ms render interval still accepts these packs.
 const P4_CUSTOM_APPEARANCE_FPS: u32 = 24;
 const P4_CUSTOM_APPEARANCE_MAX_FRAMES: u32 = 320;
-const P4_CUSTOM_READY_PROFILE_VERSION: u32 = 10;
+// v11 switches custom appearances to intra-only MJPEG frames, which the P4
+// hardware JPEG decoder consumes with no GOP state. v10 H.264 packs stay readable.
+const P4_CUSTOM_READY_PROFILE_VERSION: u32 = 11;
 // Appearance slot is 0x880000 bytes with a 4 KiB header; keep 0.5 MiB spare.
 const P4_RAW_PACK_BUDGET_BYTES: u64 = 8 * 1024 * 1024;
 // Firmware PET_P4_ASSET_CACHE_MAX_FILE_BYTES: one clip must fit one PSRAM cache slot.
@@ -341,16 +347,70 @@ impl P4ReadyProfile {
         }
     }
 
+    /// Builtin packs keep the shipped H.264 Annex-B layout byte for byte.
+    fn video_format(self) -> P4VideoFormat {
+        if self.version >= P4_CUSTOM_READY_PROFILE_VERSION {
+            P4VideoFormat::Mjpeg
+        } else {
+            P4VideoFormat::H264
+        }
+    }
+
     fn id(self) -> String {
-        format!(
-            "v{}-{}x{}-{}fps-{}f-h264-crf{}",
-            self.version,
-            P4_APPEARANCE_WIDTH,
-            P4_APPEARANCE_HEIGHT,
-            self.fps,
-            self.max_frames,
-            P4_APPEARANCE_H264_CRF
-        )
+        match self.video_format() {
+            P4VideoFormat::H264 => format!(
+                "v{}-{}x{}-{}fps-{}f-h264-crf{}",
+                self.version,
+                P4_APPEARANCE_WIDTH,
+                P4_APPEARANCE_HEIGHT,
+                self.fps,
+                self.max_frames,
+                P4_APPEARANCE_H264_CRF
+            ),
+            // Quality is deliberately absent from the cache identity: the slot
+            // budget may silently step Q55 -> Q50 -> Q45, and all three must
+            // resolve to the same ready directory so the cache stays reusable.
+            P4VideoFormat::Mjpeg => format!(
+                "v{}-{}x{}-{}fps-{}f-mjpeg-q{}",
+                self.version,
+                P4_APPEARANCE_WIDTH,
+                P4_APPEARANCE_HEIGHT,
+                self.fps,
+                self.max_frames,
+                P4_MJPEG_DEFAULT_QUALITY
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum P4VideoFormat {
+    H264,
+    Mjpeg,
+}
+
+impl P4VideoFormat {
+    fn manifest_format(self) -> &'static str {
+        match self {
+            Self::H264 => "p4-h264-v1",
+            Self::Mjpeg => "p4-mjpeg-v1",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Mjpeg => "mjpg",
+        }
+    }
+
+    /// Asset kind carried through staging/transfer. H.264 keeps its historical
+    /// `p4-h264` label so existing audio-only and LAN paths stay untouched.
+    fn asset_kind(self) -> &'static str {
+        match self {
+            Self::H264 => "p4-h264",
+            Self::Mjpeg => "p4-mjpeg",
+        }
     }
 }
 const P4_APPEARANCE_AUDIO_MAX_BYTES: usize = 1024 * 1024;
@@ -1355,7 +1415,7 @@ fn p4_audio_patch_transfer_assets(assets: &[AppearanceAssetEntry]) -> Result<Vec
     for asset in assets {
         match asset.kind {
             "p4-audio" if asset.device_path.starts_with("p4/audio/") && asset.device_path.ends_with(".wav") => selected.push(asset),
-            "p4-manifest" | "p4-h264" => {},
+            "p4-manifest" | "p4-h264" | "p4-mjpeg" => {},
             _ => return Err("audio-only invalid prepared asset kind/path".into()),
         }
     }
@@ -1424,7 +1484,10 @@ fn load_p4_audio_patch_files(
         let bytes = std::fs::read(&asset.source_path).map_err(|_| "audio-only WAV unavailable")?;
         files.push(P4AudioPatchFile { family: asset.family_name.clone(), path: asset.device_path.clone(), bytes });
     }
-    for asset in assets.into_iter().filter(|asset| asset.kind == "p4-h264") {
+    for asset in assets
+        .into_iter()
+        .filter(|asset| asset.kind == "p4-h264" || asset.kind == "p4-mjpeg")
+    {
         videos.extend(digest_appearance_assets(&[asset])?);
     }
     p4_audio_patch_byte_count(&files)?;
@@ -8369,13 +8432,53 @@ fn p4_ready_manifest(
     })?;
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|error| format!("parse P4 ready manifest failed: {error}"))?;
-    if manifest.get("format").and_then(|value| value.as_str()) != Some("p4-h264-v1")
-        || manifest.get("codec").and_then(|value| value.as_str()) != Some("h264")
-        || manifest.get("container").and_then(|value| value.as_str()) != Some("annex-b")
-        || manifest.get("width").and_then(|value| value.as_u64())
-            != Some(u64::from(P4_APPEARANCE_WIDTH))
-        || manifest.get("height").and_then(|value| value.as_u64())
-            != Some(u64::from(P4_APPEARANCE_HEIGHT))
+    let video_format = match manifest.get("format").and_then(|value| value.as_str()) {
+        Some("p4-h264-v1") => P4VideoFormat::H264,
+        Some("p4-mjpeg-v1") => P4VideoFormat::Mjpeg,
+        _ => {
+            return Err(format!(
+                "P4 ready manifest does not match profile {}",
+                profile.id()
+            ))
+        }
+    };
+    // The pack must use the format this profile builds: a v11 custom profile
+    // never reads a stale v10 H.264 pack, and the builtin never reads MJPEG.
+    if video_format != profile.video_format() {
+        return Err(format!(
+            "P4 ready manifest does not match profile {}",
+            profile.id()
+        ));
+    }
+    // `codec`/`container` describe H.264 only (firmware reads `format` alone).
+    // An H.264 pack must declare them; an MJPEG pack must not carry them, so a
+    // stale or mislabelled pack is never accepted silently.
+    let codec_ok = match video_format {
+        P4VideoFormat::H264 => {
+            manifest.get("codec").and_then(|value| value.as_str()) == Some("h264")
+                && manifest.get("container").and_then(|value| value.as_str()) == Some("annex-b")
+        }
+        P4VideoFormat::Mjpeg => {
+            manifest.get("codec").is_none() && manifest.get("container").is_none()
+        }
+    };
+    let width = manifest.get("width").and_then(|value| value.as_u64());
+    let height = manifest.get("height").and_then(|value| value.as_u64());
+    let dimensions_ok = match video_format {
+        P4VideoFormat::H264 => {
+            width == Some(u64::from(P4_APPEARANCE_WIDTH))
+                && height == Some(u64::from(P4_APPEARANCE_HEIGHT))
+        }
+        // Only the two ladder rungs this exporter can emit, never an arbitrary size.
+        P4VideoFormat::Mjpeg => {
+            (width == Some(u64::from(P4_APPEARANCE_WIDTH))
+                && height == Some(u64::from(P4_APPEARANCE_HEIGHT)))
+                || (width == Some(u64::from(P4_MJPEG_FALLBACK_WIDTH))
+                    && height == Some(u64::from(P4_MJPEG_FALLBACK_HEIGHT)))
+        }
+    };
+    if !codec_ok
+        || !dimensions_ok
         || manifest.get("fps").and_then(|value| value.as_u64())
             != Some(u64::from(profile.fps))
     {
@@ -8386,6 +8489,29 @@ fn p4_ready_manifest(
     }
 
     Ok(manifest)
+}
+
+/// Video format plus the frame geometry a manifest declares. Both are already
+/// validated by `p4_ready_manifest`; this only names them for the pack loader.
+fn p4_ready_video_contract(
+    manifest: &serde_json::Value,
+) -> Result<(P4VideoFormat, u32, u32), String> {
+    let format = match manifest.get("format").and_then(|value| value.as_str()) {
+        Some("p4-mjpeg-v1") => P4VideoFormat::Mjpeg,
+        Some("p4-h264-v1") => P4VideoFormat::H264,
+        _ => return Err("P4 ready manifest has an unsupported video format".to_string()),
+    };
+    let width = manifest
+        .get("width")
+        .and_then(|value| value.as_u64())
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| "P4 ready manifest has an invalid width".to_string())?;
+    let height = manifest
+        .get("height")
+        .and_then(|value| value.as_u64())
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| "P4 ready manifest has an invalid height".to_string())?;
+    Ok((format, width, height))
 }
 
 pub(crate) fn prepared_p4_pack_identity(appearance_dir: &Path) -> Result<String, String> {
@@ -8478,10 +8604,41 @@ fn load_p4_pack_from_profile_root(
                 error
             )
         })?;
-        let actual =
-            parse_p4_h264_stream(&stream_bytes, P4_APPEARANCE_WIDTH, P4_APPEARANCE_HEIGHT)?;
-        if u64::from(actual.frames) != frame_count
-            || u64::from(actual.stream_bytes) != expected_stream_bytes
+        let (video_format, device_width, device_height) = p4_ready_video_contract(&manifest)?;
+        let actual = match video_format {
+            P4VideoFormat::H264 => {
+                let parsed =
+                    parse_p4_h264_stream(&stream_bytes, P4_APPEARANCE_WIDTH, P4_APPEARANCE_HEIGHT)?;
+                (parsed.frames, parsed.stream_bytes)
+            }
+            P4VideoFormat::Mjpeg => {
+                let parsed = parse_p4_mjpeg_stream(
+                    &stream_bytes,
+                    device_width,
+                    device_height,
+                    profile.max_frames,
+                )?;
+                // The manifest index is authoritative for the device, so it must
+                // describe exactly the bytes on disk: lengths and count alike.
+                let indexed = family
+                    .get("frameSizes")
+                    .and_then(|value| value.as_array())
+                    .and_then(|sizes| sizes.iter().map(|size| size.as_u64()).collect::<Option<Vec<_>>>())
+                    .ok_or_else(|| {
+                        format!("P4 ready family {family_name} has an invalid frameSizes index")
+                    })?;
+                let expected = parsed.frame_sizes.iter().map(|size| u64::from(*size)).collect::<Vec<_>>();
+                if indexed != expected {
+                    return Err(format!(
+                        "P4 ready family {family_name} frameSizes does not match {}",
+                        source_path.display()
+                    ));
+                }
+                (parsed.frames, parsed.stream_bytes)
+            }
+        };
+        if u64::from(actual.0) != frame_count
+            || u64::from(actual.1) != expected_stream_bytes
         {
             return Err(format!(
                 "P4 ready family {family_name} frame index does not match {}",
@@ -8491,7 +8648,7 @@ fn load_p4_pack_from_profile_root(
         if seen_paths.insert(device_path.clone()) {
             assets.push(AppearanceAssetEntry {
                 family_name: family_name.clone(),
-                kind: "p4-h264",
+                kind: video_format.asset_kind(),
                 source_path,
                 device_path,
             });
@@ -8613,10 +8770,16 @@ pub fn prepare_p4_appearance(
         .tempdir_in(&ready_base)
         .map_err(|error| format!("create P4 ready staging directory failed: {error}"))?;
     let mut sampling_fps = profile.fps;
+    // MJPEG spends the slot budget on quality first, then resolution. H.264
+    // keeps its own sampling fallback and never touches the tier.
+    let mut tier = P4ExportTier::full_size();
     let prepared = loop {
-        let reuse_cache = existing_is_valid && sampling_fps == profile.fps;
+        let reuse_cache = existing_is_valid
+            && sampling_fps == profile.fps
+            && tier == P4ExportTier::full_size();
         stage_p4_appearance_pack_with_exporter(
             profile,
+            tier,
             families,
             appearance_dir,
             app_data_dir,
@@ -8634,11 +8797,7 @@ pub fn prepare_p4_appearance(
                         if std::fs::copy(&cached, output).is_ok() {
                             if let Ok(bytes) = std::fs::read(output) {
                                 if let (Ok(stream), Ok(duration_ms)) = (
-                                    parse_p4_h264_stream(
-                                        &bytes,
-                                        P4_APPEARANCE_WIDTH,
-                                        P4_APPEARANCE_HEIGHT,
-                                    ),
+                                    p4_parse_staged_stream(&bytes, profile, tier),
                                     probe_video_duration_ms(&ffmpeg, input),
                                 ) {
                                     return p4_exported_stream(
@@ -8654,30 +8813,75 @@ pub fn prepare_p4_appearance(
                     }
                 }
             }
-            export_p4_h264_stream(&ffmpeg, input, output, profile, sampling_fps)
+            match profile.video_format() {
+                P4VideoFormat::H264 => {
+                    export_p4_h264_stream(&ffmpeg, input, output, profile, sampling_fps)
+                }
+                P4VideoFormat::Mjpeg => {
+                    export_p4_mjpeg_stream(&ffmpeg, input, output, profile, sampling_fps, tier)
+                }
+            }
             },
         )?;
         let (staged_assets, prepared) = load_p4_pack_from_profile_root(staging.path(), profile)?;
-        if p4_pack_fits_device_slot(&staged_assets, profile)?
-            || sampling_fps <= P4_CUSTOM_FALLBACK_SAMPLING_FPS
-        {
+        if p4_pack_fits_device_slot(&staged_assets, profile)? {
             break prepared;
         }
-        // A 24 fps pack that would overflow one appearance slot is re-sampled at 15 fps
-        // from the same local MP4s (no regeneration, no provider call).
+        if profile.video_format() == P4VideoFormat::H264 {
+            if sampling_fps <= P4_CUSTOM_FALLBACK_SAMPLING_FPS {
+                break prepared;
+            }
+            // A 24 fps pack that would overflow one appearance slot is re-sampled at
+            // 15 fps from the same local MP4s (no regeneration, no provider call).
+            eprintln!(
+                "[p4-ready] {} pack is {} bytes, over the {} byte slot budget; re-sampling at {} fps",
+                profile.id(),
+                prepared.byte_count,
+                P4_RAW_PACK_BUDGET_BYTES,
+                P4_CUSTOM_FALLBACK_SAMPLING_FPS
+            );
+            sampling_fps = P4_CUSTOM_FALLBACK_SAMPLING_FPS;
+            staging = tempfile::Builder::new()
+                .prefix(".prepare-")
+                .tempdir_in(&ready_base)
+                .map_err(|error| format!("create P4 ready staging directory failed: {error}"))?;
+            continue;
+        }
+        let Some((width, height, quality)) =
+            p4_mjpeg_budget_step(tier.width, tier.height, tier.quality)
+        else {
+            // Never ship an over-budget pack: report it instead of letting the
+            // device reject the transfer after erasing its appearance partition.
+            return Err(format!(
+                "该形象不适合 MJPEG：{}x{} Q{} 仍需 {} 字节，超过 {} 字节的形象槽位预算",
+                tier.width,
+                tier.height,
+                tier.quality,
+                prepared.byte_count,
+                P4_RAW_PACK_BUDGET_BYTES
+            ));
+        };
         eprintln!(
-            "[p4-ready] {} pack is {} bytes, over the {} byte slot budget; re-sampling at {} fps",
+            "[p4-ready] {} pack is {} bytes, over the {} byte slot budget; falling back to {}x{} Q{}",
             profile.id(),
             prepared.byte_count,
             P4_RAW_PACK_BUDGET_BYTES,
-            P4_CUSTOM_FALLBACK_SAMPLING_FPS
+            width,
+            height,
+            quality
         );
-        sampling_fps = P4_CUSTOM_FALLBACK_SAMPLING_FPS;
+        tier = P4ExportTier { width, height, quality };
         staging = tempfile::Builder::new()
             .prefix(".prepare-")
             .tempdir_in(&ready_base)
             .map_err(|error| format!("create P4 ready staging directory failed: {error}"))?;
     };
+    if profile.video_format() == P4VideoFormat::Mjpeg {
+        eprintln!(
+            "[p4-ready] {} pack_id={} bytes={} tier={}x{} Q{}",
+            prepared.profile, prepared.pack_id, prepared.byte_count, tier.width, tier.height, tier.quality
+        );
+    }
 
     if let Ok((_, existing)) = load_p4_pack_from_profile_root(&final_root, profile) {
         if existing.pack_id == prepared.pack_id {
@@ -8731,6 +8935,9 @@ struct P4FrameSpec {
     frame_duration_ms: u32,
     duration_ms: u32,
     audio_device_path: Option<String>,
+    /// Per-frame JPEG lengths for MJPEG families; empty for H.264, whose frames
+    /// firmware locates inside the Annex-B stream instead.
+    frame_sizes: Vec<u32>,
 }
 
 fn manifest_asset_path(
@@ -8904,14 +9111,31 @@ fn p4_file_sha256_hex(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn p4_content_addressed_video_path(sha256: &str) -> Result<String, String> {
+fn p4_content_addressed_video_path(sha256: &str, format: P4VideoFormat) -> Result<String, String> {
     let prefix = sha256
         .get(..24)
         .ok_or_else(|| "P4 video SHA-256 is too short".to_string())?;
-    Ok(format!("p4/families/sha256-{prefix}.h264"))
+    Ok(format!(
+        "p4/families/sha256-{prefix}.{}",
+        format.extension()
+    ))
 }
 
+/// H.264-shaped manifest used by the existing contract tests. Production export
+/// goes through `build_p4_video_manifest` with the profile's own format.
+#[cfg(test)]
 fn build_p4_h264_manifest(
+    specs: &[P4FrameSpec],
+    width: u32,
+    height: u32,
+    fps: u32,
+    pack_id: &str,
+) -> serde_json::Value {
+    build_p4_video_manifest(P4VideoFormat::H264, specs, width, height, fps, pack_id)
+}
+
+fn build_p4_video_manifest(
+    video_format: P4VideoFormat,
     specs: &[P4FrameSpec],
     width: u32,
     height: u32,
@@ -8931,6 +9155,12 @@ fn build_p4_h264_manifest(
                 "frameDurationMs": spec.frame_duration_ms,
                 "durationMs": spec.duration_ms,
             });
+            if video_format == P4VideoFormat::Mjpeg {
+                // Firmware pet_p4_assets.c json_parse_frame_sizes accepts only
+                // non-zero entries <= 512 KiB, at most 320 of them; it then
+                // recomputes streamBytes as their sum and rejects > 4 MiB.
+                family["frameSizes"] = serde_json::json!(spec.frame_sizes);
+            }
             if let Some(audio_path) = spec.audio_device_path.as_deref() {
                 family["audioPath"] = serde_json::json!(audio_path);
                 family["audioSource"] = serde_json::json!("custom");
@@ -8939,17 +9169,22 @@ fn build_p4_h264_manifest(
         })
         .collect::<Vec<_>>();
 
-    serde_json::json!({
-        "format": "p4-h264-v1",
+    let mut manifest = serde_json::json!({
+        "format": video_format.manifest_format(),
         "systemCues": true,
         "packId": pack_id,
-        "codec": "h264",
-        "container": "annex-b",
         "width": width,
         "height": height,
         "fps": fps,
         "families": p4_families,
-    })
+    });
+    // Firmware keys on `format` alone; keep `codec`/`container` on H.264 packs
+    // because the LAN manifest validator and older builds still require them.
+    if video_format == P4VideoFormat::H264 {
+        manifest["codec"] = serde_json::json!("h264");
+        manifest["container"] = serde_json::json!("annex-b");
+    }
+    manifest
 }
 
 pub(crate) fn ffmpeg_container_duration_ms(stderr: &[u8]) -> Option<u64> {
@@ -9056,7 +9291,9 @@ fn p4_pack_fits_device_slot(
         let len = std::fs::metadata(&asset.source_path)
             .map_err(|error| format!("stat P4 ready asset failed {}: {error}", asset.source_path.display()))?
             .len();
-        if asset.kind == "p4-h264" && len > u64::from(P4_CLIP_STREAM_MAX_BYTES) {
+        if (asset.kind == "p4-h264" || asset.kind == "p4-mjpeg")
+            && len > u64::from(P4_CLIP_STREAM_MAX_BYTES)
+        {
             return Ok(false);
         }
         if asset.kind != "p4-manifest" {
@@ -9144,6 +9381,61 @@ fn build_p4_h264_ffmpeg_args(
     args.extend([
         "-f".to_string(),
         "h264".to_string(),
+        output.display().to_string(),
+    ]);
+    args
+}
+
+/// Raw `mjpeg` muxing emits back-to-back JPEG images with no container framing,
+/// which is exactly the layout firmware parses. `-huffman optimal` trades one
+/// extra encode pass for smaller frames; yuvj420p quarters chroma resolution,
+/// which is both cheaper and what the P4 hardware JPEG decoder produces.
+/// FFmpeg's mjpeg `-q:v` is a qscale *slider* (2 = best, 31 = worst), not a
+/// 0-100 quality percentage. Map the ladder's 100-point quality scale onto it
+/// so Q55/Q50/Q45 are visibly distinct and monotonic.
+fn p4_mjpeg_qscale(quality: u8) -> u8 {
+    let q = quality.clamp(1, 100) as u32;
+    let qscale = 31 - (q * 29 / 100);
+    qscale.clamp(2, 31) as u8
+}
+
+fn build_p4_mjpeg_ffmpeg_args(
+    input: &Path,
+    output: &Path,
+    width: u32,
+    height: u32,
+    sampling_fps: f64,
+    max_frames: u32,
+    quality: u8,
+    optimal_huffman: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-y".to_string(),
+        "-v".to_string(),
+        "error".to_string(),
+        "-nostdin".to_string(),
+        "-i".to_string(),
+        input.display().to_string(),
+        "-vf".to_string(),
+        format!(
+            "fps={sampling_fps:.6},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
+        ),
+        "-frames:v".to_string(),
+        max_frames.to_string(),
+        "-an".to_string(),
+        "-c:v".to_string(),
+        "mjpeg".to_string(),
+        "-pix_fmt".to_string(),
+        "yuvj420p".to_string(),
+        "-q:v".to_string(),
+        p4_mjpeg_qscale(quality).to_string(),
+    ];
+    if optimal_huffman {
+        args.extend(["-huffman".to_string(), "optimal".to_string()]);
+    }
+    args.extend([
+        "-f".to_string(),
+        "mjpeg".to_string(),
         output.display().to_string(),
     ]);
     args
@@ -9275,6 +9567,91 @@ fn parse_p4_h264_stream(bytes: &[u8], width: u32, height: u32) -> Result<P4H264S
     })
 }
 
+/// Firmware PET_P4_MAX_JPEG_BYTES: one JPEG image must fit the decoder input buffer.
+const P4_MJPEG_MAX_FRAME_BYTES: u32 = 512 * 1024;
+/// Half-resolution rung of the MJPEG budget ladder (640x480 -> 512x384).
+const P4_MJPEG_FALLBACK_WIDTH: u32 = 512;
+const P4_MJPEG_FALLBACK_HEIGHT: u32 = 384;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct P4MjpegStream {
+    frames: u32,
+    stream_bytes: u32,
+    frame_sizes: Vec<u32>,
+}
+
+/// Mirrors firmware pet_p4_assets.c: an MJPEG family is a bare concatenation of
+/// complete JPEG images indexed by per-frame byte lengths. Firmware seeks to a
+/// frame by summing `frameSizes[0..frame]`, so a stray byte, a gap, or an EOI
+/// that does not land on a frame boundary would desynchronise every later frame.
+fn parse_p4_mjpeg_stream(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    max_frames: u32,
+) -> Result<P4MjpegStream, String> {
+    if width == 0 || height == 0 {
+        return Err("P4 MJPEG width and height must be positive".to_string());
+    }
+    if max_frames == 0 {
+        return Err("P4 MJPEG frame limit must be positive".to_string());
+    }
+    let mut frame_sizes = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        if bytes.len() - cursor < 2 || bytes[cursor..cursor + 2] != [0xFF, 0xD8] {
+            return Err(format!(
+                "P4 MJPEG frame at offset {cursor} does not start with SOI"
+            ));
+        }
+        let mut scan = cursor + 2;
+        let end = loop {
+            if scan + 1 >= bytes.len() {
+                return Err("P4 MJPEG frame is missing its EOI marker".to_string());
+            }
+            if bytes[scan] == 0xFF && bytes[scan + 1] == 0xD9 {
+                break scan + 2;
+            }
+            scan += 1;
+        };
+        let size = end - cursor;
+        if size > P4_MJPEG_MAX_FRAME_BYTES as usize {
+            return Err(format!(
+                "P4 MJPEG frame is {size} bytes, over the {P4_MJPEG_MAX_FRAME_BYTES} byte firmware cap"
+            ));
+        }
+        if frame_sizes.len() >= max_frames as usize {
+            return Err(format!("P4 MJPEG stream has more than {max_frames} frames"));
+        }
+        frame_sizes.push(u32::try_from(size).map_err(|_| "P4 MJPEG frame is too large")?);
+        cursor = end;
+    }
+    if frame_sizes.is_empty() {
+        return Err("P4 MJPEG stream contains no frames".to_string());
+    }
+    Ok(P4MjpegStream {
+        frames: frame_sizes.len() as u32,
+        stream_bytes: u32::try_from(bytes.len())
+            .map_err(|_| "P4 MJPEG stream is too large".to_string())?,
+        frame_sizes,
+    })
+}
+
+/// Next cheaper MJPEG tier after the current one, or `None` at the floor.
+/// Quality goes first: dropping Q55->Q50 costs less visible detail than halving
+/// the pixels, and intra-only MJPEG has no temporal prediction to lean on.
+fn p4_mjpeg_budget_step(width: u32, height: u32, quality: u8) -> Option<(u32, u32, u8)> {
+    let half_resolution = width <= P4_MJPEG_FALLBACK_WIDTH;
+    match (half_resolution, quality) {
+        (false, 55) => Some((width, height, 50)),
+        (false, 50) => Some((width, height, 45)),
+        (false, _) => Some((P4_MJPEG_FALLBACK_WIDTH, P4_MJPEG_FALLBACK_HEIGHT, 55)),
+        (true, 55) => Some((width, height, 50)),
+        (true, 50) => Some((width, height, 45)),
+        _ => None,
+    }
+}
+
 fn validate_p4_audio_wav(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("P4 audio cue is not a RIFF/WAVE file".to_string());
@@ -9404,6 +9781,7 @@ fn collect_p4_asset_pack(
     width: u32,
     height: u32,
     fps: u32,
+    video_format: P4VideoFormat,
 ) -> Result<Vec<AppearanceAssetEntry>, String> {
     let mut payload_assets = Vec::new();
     let mut seen_device_paths = HashSet::new();
@@ -9418,7 +9796,7 @@ fn collect_p4_asset_pack(
             }
             payload_assets.push(AppearanceAssetEntry {
                 family_name: spec.family_name.clone(),
-                kind: "p4-h264",
+                kind: video_format.asset_kind(),
                 source_path,
                 device_path: spec.device_path.clone(),
             });
@@ -9443,11 +9821,11 @@ fn collect_p4_asset_pack(
         }
     }
 
-    let identity_manifest = build_p4_h264_manifest(specs, width, height, fps, "");
+    let identity_manifest = build_p4_video_manifest(video_format, specs, width, height, fps, "");
     let manifest_identity =
         crate::json_canonical::canonical_vec(&identity_manifest).map_err(|error| error.to_string())?;
     let pack_id = compute_p4_pack_id(&payload_assets, &manifest_identity)?;
-    let manifest = build_p4_h264_manifest(specs, width, height, fps, &pack_id);
+    let manifest = build_p4_video_manifest(video_format, specs, width, height, fps, &pack_id);
     let manifest_path = staging_dir.join("p4").join("manifest.json");
     if let Some(parent) = manifest_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建 P4 manifest 目录失败: {}", e))?;
@@ -9470,8 +9848,49 @@ fn collect_p4_asset_pack(
     Ok(assets)
 }
 
+/// Geometry and quality of one export attempt. H.264 always uses 640x480; the
+/// MJPEG budget ladder may shrink the frame, and the manifest follows the tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct P4ExportTier {
+    width: u32,
+    height: u32,
+    quality: u8,
+}
+
+impl P4ExportTier {
+    fn full_size() -> Self {
+        Self {
+            width: P4_APPEARANCE_WIDTH,
+            height: P4_APPEARANCE_HEIGHT,
+            quality: P4_MJPEG_DEFAULT_QUALITY,
+        }
+    }
+}
+
+/// Validate a staged video against its profile and report the frame index that
+/// will be written to the manifest. The index always comes from the bytes on
+/// disk, never from exporter counters, so it cannot drift from the payload.
+fn p4_parse_staged_stream(
+    bytes: &[u8],
+    profile: P4ReadyProfile,
+    tier: P4ExportTier,
+) -> Result<P4MjpegStream, String> {
+    match profile.video_format() {
+        P4VideoFormat::H264 => {
+            let parsed = parse_p4_h264_stream(bytes, P4_APPEARANCE_WIDTH, P4_APPEARANCE_HEIGHT)?;
+            Ok(P4MjpegStream {
+                frames: parsed.frames,
+                stream_bytes: parsed.stream_bytes,
+                frame_sizes: Vec::new(),
+            })
+        }
+        P4VideoFormat::Mjpeg => parse_p4_mjpeg_stream(bytes, tier.width, tier.height, profile.max_frames),
+    }
+}
+
 fn stage_p4_appearance_pack_with_exporter<F>(
     profile: P4ReadyProfile,
+    tier: P4ExportTier,
     families: &[serde_json::Value],
     appearance_dir: &Path,
     app_data_dir: &Path,
@@ -9484,8 +9903,9 @@ where
     let frames_dir = staging_dir.join("p4").join("families");
     std::fs::create_dir_all(&frames_dir).map_err(|e| format!("创建 P4 帧目录失败: {}", e))?;
 
+    let video_format = profile.video_format();
     let mut specs = Vec::new();
-    let mut shared_videos: HashMap<String, (String, P4ExportedStream)> = HashMap::new();
+    let mut shared_videos: HashMap<String, (String, P4ExportedStream, Vec<u32>)> = HashMap::new();
     for family in families {
         let ok = family.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         if !ok {
@@ -9506,11 +9926,11 @@ where
         }
 
         let source_sha256 = p4_file_sha256_hex(&video_path)?;
-        let (device_path, exported) =
+        let (device_path, exported, frame_sizes) =
             if let Some(shared) = shared_videos.get(&source_sha256).cloned() {
                 shared
             } else {
-                let device_path = p4_content_addressed_video_path(&source_sha256)?;
+                let device_path = p4_content_addressed_video_path(&source_sha256, video_format)?;
                 let output_path = staging_dir.join(&device_path);
                 let exported = exporter(&video_path, &output_path)?;
                 if exported.frames == 0 || exported.stream_bytes == 0 {
@@ -9522,8 +9942,15 @@ where
                         output_path.display()
                     ));
                 }
-                shared_videos.insert(source_sha256, (device_path.clone(), exported.clone()));
-                (device_path, exported)
+                let bytes = std::fs::read(&output_path).map_err(|error| {
+                    format!("read P4 staged video failed {}: {}", output_path.display(), error)
+                })?;
+                let staged = p4_parse_staged_stream(&bytes, profile, tier)?;
+                shared_videos.insert(
+                    source_sha256,
+                    (device_path.clone(), exported.clone(), staged.frame_sizes.clone()),
+                );
+                (device_path, exported, staged.frame_sizes)
             };
         let audio_device_path = if let Some(audio_path) = p4_custom_audio_path(
             family,
@@ -9549,6 +9976,7 @@ where
             frame_duration_ms: exported.frame_duration_ms,
             duration_ms: exported.duration_ms,
             audio_device_path,
+            frame_sizes,
         });
     }
 
@@ -9556,13 +9984,7 @@ where
         return Err("没有可同步到 ESP-P4 的形象帧".to_string());
     }
 
-    collect_p4_asset_pack(
-        staging_dir,
-        &specs,
-        P4_APPEARANCE_WIDTH,
-        P4_APPEARANCE_HEIGHT,
-        profile.fps,
-    )
+    collect_p4_asset_pack(staging_dir, &specs, tier.width, tier.height, profile.fps, video_format)
 }
 
 fn p4_custom_audio_path(
@@ -9635,6 +10057,103 @@ fn export_p4_h264_stream(
     }
     p4_exported_stream(profile, duration_ms, stream.frames, stream.stream_bytes)
 }
+fn export_p4_mjpeg_stream(
+    ffmpeg: &str,
+    input: &Path,
+    output: &Path,
+    profile: P4ReadyProfile,
+    sampling_fps: u32,
+    tier: P4ExportTier,
+) -> Result<P4ExportedStream, String> {
+    if let Some(parent) = output.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "create P4 video output directory failed {}: {}",
+                parent.display(),
+                e
+            )
+        })?;
+    }
+    let duration_ms = probe_video_duration_ms(ffmpeg, input)?;
+    let sampling = p4_sampling_fps(profile, sampling_fps, duration_ms);
+    let mut args = build_p4_mjpeg_ffmpeg_args(
+        input,
+        output,
+        tier.width,
+        tier.height,
+        sampling,
+        profile.max_frames,
+        tier.quality,
+        true,
+    );
+    let mut result = crate::command_for_host(ffmpeg)
+        .args(&args)
+        .output()
+        .map_err(|e| format!("start ffmpeg P4 MJPEG export failed: {}", e))?;
+    if !result.status.success()
+        && String::from_utf8_lossy(&result.stderr)
+            .to_ascii_lowercase()
+            .contains("huffman")
+    {
+        // Older runtimes without the `optimal` mode still export a valid pack,
+        // just slightly larger, rather than failing the whole appearance.
+        args = build_p4_mjpeg_ffmpeg_args(
+            input,
+            output,
+            tier.width,
+            tier.height,
+            sampling,
+            profile.max_frames,
+            tier.quality,
+            false,
+        );
+        result = crate::command_for_host(ffmpeg)
+            .args(&args)
+            .output()
+            .map_err(|e| format!("start ffmpeg P4 MJPEG export failed: {}", e))?;
+    }
+    if !result.status.success() {
+        let _ = std::fs::remove_file(output);
+        let stderr = String::from_utf8_lossy(&result.stderr).trim().to_string();
+        return Err(format!(
+            "ffmpeg P4 MJPEG export failed for {}: {}",
+            input.display(),
+            if stderr.is_empty() {
+                format!("exit {:?}", result.status.code())
+            } else {
+                stderr
+            }
+        ));
+    }
+    let bytes = std::fs::read(output)
+        .map_err(|e| format!("read P4 MJPEG stream failed {}: {}", output.display(), e))?;
+    let stream = parse_p4_mjpeg_stream(&bytes, tier.width, tier.height, profile.max_frames)?;
+    if stream.stream_bytes > P4_CLIP_STREAM_MAX_BYTES {
+        return Err(format!(
+            "该形象不适合 MJPEG：{}x{} Q{} 单文件 {} 字节，超过 {} 字节的缓存槽位；请在形象画廊改用更短或更低动态的素材",
+            tier.width,
+            tier.height,
+            tier.quality,
+            stream.stream_bytes,
+            P4_CLIP_STREAM_MAX_BYTES
+        ));
+    }
+    // Decode the finished frames once, so a corrupt encode never reaches the device.
+    let decode = crate::command_for_host(ffmpeg)
+        .args(["-v", "error", "-nostdin", "-f", "mjpeg", "-i"])
+        .arg(output)
+        .args(["-an", "-f", "null", "-"])
+        .output()
+        .map_err(|error| format!("start P4 MJPEG decode validation failed: {error}"))?;
+    if !decode.status.success() {
+        return Err(format!(
+            "P4 MJPEG stream failed post-encode decode validation: {}",
+            String::from_utf8_lossy(&decode.stderr).trim()
+        ));
+    }
+    p4_exported_stream(profile, duration_ms, stream.frames, stream.stream_bytes)
+}
+
 fn appearance_asset_chunk_delay(encoded_len: usize) -> Duration {
     let transfer_ms = ((encoded_len as u64) * 1000)
         .div_ceil(usb_uart_wire_bytes_per_sec(DEFAULT_USB_SERIAL_BAUD));
@@ -9909,10 +10428,12 @@ mod tests {
         let tmp=tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("done.mp4"),b"video").unwrap();
         let build=|family:serde_json::Value, name:&str| {
-            let assets=stage_p4_appearance_pack_with_exporter(P4_BUILTIN_READY_PROFILE,&[family],tmp.path(),tmp.path(),&tmp.path().join(name),|_, output| {
-                std::fs::write(output,b"stream").unwrap();
-                Ok(P4ExportedStream{frames:1,stream_bytes:6,fps:15,frame_duration_ms:67,duration_ms:67})
+            let assets=stage_p4_appearance_pack_with_exporter(P4_BUILTIN_READY_PROFILE,P4ExportTier::full_size(),&[family],tmp.path(),tmp.path(),&tmp.path().join(name),|_, output| {
+                let stream = p4_test_h264_stream();
+                std::fs::write(output,&stream).unwrap();
+                Ok(P4ExportedStream{frames:1,stream_bytes:stream.len() as u32,fps:15,frame_duration_ms:67,duration_ms:67})
             }).unwrap();
+            assert!(!assets.is_empty());
             p4_pack_id_from_assets(&assets).unwrap()
         };
         let family=serde_json::json!({"family":"done","ok":true});
@@ -10534,6 +11055,37 @@ manager.activate_memory_test_connection();
         wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
         wav.extend_from_slice(&pcm);
         wav
+    }
+
+    /// Smallest stream `parse_p4_h264_stream` accepts: Baseline SPS, PPS, one
+    /// AUD and one IDR slice forming a single access unit.
+    fn p4_test_h264_stream() -> Vec<u8> {
+        vec![
+            0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0xda, 0x02, 0x80, 0xbf, 0xe5, 0x84, 0, 0, 3, 0, 4,
+            0, 0, 3, 0, 0x7a, 0x3c, 0x58, 0xba, 0x80, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0,
+            1, 0x09, 0xf0, 0, 0, 0, 1, 0x65, 0x88, 0x84,
+        ]
+    }
+
+    /// Synthetic concatenated JPEG stream of exactly `total_len` bytes (>= 120*4):
+    /// 120 frames shaped `SOI .. EOI`. Long enough to exercise the 2 MiB slot and
+    /// pack caps against the real `p4_pack_fits_device_slot` byte accounting.
+    fn p4_test_mjpeg_stream(total_len: usize) -> Vec<u8> {
+        const FRAMES: usize = 120;
+        let base = total_len.saturating_sub(FRAMES * 4) / FRAMES;
+        let mut out = Vec::with_capacity(total_len);
+        for index in 0..FRAMES {
+            // Give the last frame the remainder so the whole stream is exact.
+            let filler = if index + 1 == FRAMES {
+                total_len - FRAMES * 4 - base * (FRAMES - 1)
+            } else {
+                base
+            };
+            out.extend_from_slice(&[0xff, 0xd8]);
+            out.extend(std::iter::repeat(0u8).take(filler));
+            out.extend_from_slice(&[0xff, 0xd9]);
+        }
+        out
     }
 
     impl Write for SharedWriter {
@@ -11528,6 +12080,7 @@ manager.activate_memory_test_connection();
             frame_duration_ms: 480,
             duration_ms: 960,
             audio_device_path: Some("p4/audio/idle.default.wav".to_string()),
+            frame_sizes: Vec::new(),
         }];
 
         let manifest = build_p4_h264_manifest(&specs, 640, 480, 10, "test-pack");
@@ -11641,6 +12194,80 @@ manager.activate_memory_test_connection();
         assert!(exported.stream_bytes > 0);
     }
 
+    /// End-to-end MJPEG smoke: encodes a real clip through the exact production
+    /// ladder (Q55 -> Q50 -> Q45, 640x480 -> 512x384), asserts the frame count and
+    /// the exact byte-for-byte manifest index when a tier fits, records the
+    /// over-budget tiers the prepare loop would skip, and prints a KB/frame + pack
+    /// MB volume table for the design report.
+    #[test]
+    #[ignore = "requires PET_MANAGER_FFMPEG_SMOKE_INPUT and a host LGPL FFmpeg runtime"]
+    fn p4_mjpeg_exporter_encodes_a_real_clip_within_budget() {
+        let ffmpeg = std::env::var("PET_MANAGER_FFMPEG_SMOKE_BIN")
+            .expect("PET_MANAGER_FFMPEG_SMOKE_BIN is required");
+        let input = PathBuf::from(
+            std::env::var("PET_MANAGER_FFMPEG_SMOKE_INPUT")
+                .expect("PET_MANAGER_FFMPEG_SMOKE_INPUT is required"),
+        );
+        let temp = tempfile::tempdir().expect("create smoke output directory");
+        let profile = P4_CUSTOM_READY_PROFILE;
+        let mut any_fit = false;
+        eprintln!("tier  frames  bytes   KB/frame  MB(total)  status");
+        for (width, height, quality) in [
+            (640u32, 480u32, 55u8),
+            (640, 480, 50),
+            (640, 480, 45),
+            (512, 384, 55),
+        ] {
+            let tier = P4ExportTier { width, height, quality };
+            let output = temp.path().join(format!("{width}x{height}-q{quality}.mjpg"));
+            // An over-budget tier is exactly what the prepare loop steps past: the
+            // exporter must reject it so the next tier is tried, never ship it.
+            let exported = match export_p4_mjpeg_stream(
+                &ffmpeg,
+                &input,
+                &output,
+                profile,
+                profile.fps,
+                tier,
+            ) {
+                Ok(exported) => exported,
+                Err(error) => {
+                    eprintln!(
+                        "{:>4}x{:<4} Q{:>2}  over-budget: {}",
+                        width, height, quality, error
+                    );
+                    continue;
+                }
+            };
+            let bytes = std::fs::read(&output).unwrap();
+            let parsed = parse_p4_mjpeg_stream(&bytes, width, height, profile.max_frames).unwrap();
+            // The exported counter must agree with the bytes on disk.
+            assert_eq!(exported.frames, parsed.frames);
+            assert_eq!(exported.stream_bytes as usize, bytes.len());
+            assert!(
+                parsed.frame_sizes.iter().map(|s| *s as u64).sum::<u64>() == bytes.len() as u64,
+                "frameSizes must sum to the file length"
+            );
+            assert!(
+                exported.stream_bytes <= P4_CLIP_STREAM_MAX_BYTES,
+                "one clip must fit the 2 MiB PSRAM cache slot"
+            );
+            any_fit = true;
+            let kb_per_frame = bytes.len() as f64 / 1024.0 / parsed.frames as f64;
+            eprintln!(
+                "{:>4}x{:<4} Q{:>2}  {:>4}  {:>8}  {:>8.2}  {:>8.2}  ok",
+                width,
+                height,
+                quality,
+                parsed.frames,
+                bytes.len(),
+                kb_per_frame,
+                bytes.len() as f64 / (1024.0 * 1024.0),
+            );
+        }
+        assert!(any_fit, "at least one MJPEG tier must fit the 2 MiB cache slot");
+    }
+
     #[test]
     fn p4_duration_probe_prefers_container_duration_over_last_packet_timestamp() {
         let stderr = b"Input #0\n  Duration: 00:00:15.13, start: 0.000000, bitrate: 269 kb/s\n";
@@ -11668,7 +12295,9 @@ manager.activate_memory_test_connection();
     #[test]
     fn custom_appearances_sample_at_24_fps_within_the_firmware_frame_catalog() {
         let custom = P4_CUSTOM_READY_PROFILE;
-        assert_eq!(custom.id(), "v10-640x480-24fps-320f-h264-crf27");
+        assert_eq!(custom.id(), "v11-640x480-24fps-320f-mjpeg-q55");
+        assert_eq!(custom.video_format(), P4VideoFormat::Mjpeg);
+        assert_eq!(P4_BUILTIN_READY_PROFILE.video_format(), P4VideoFormat::H264);
         // Provider clips are 24 fps and 5 s: sampled 1:1, 121 frames, no duplicate frames.
         assert_eq!(p4_sampling_fps(custom, custom.fps, 5_040), 24.0);
         // The 15 s ceiling still fits 320 frames at 21.3 fps; longer clips lower the rate.
@@ -11710,21 +12339,33 @@ manager.activate_memory_test_connection();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("p4-ready").join("probe");
         std::fs::create_dir_all(root.join("p4")).unwrap();
-        let manifest = |fps: u32| {
-            serde_json::json!({
-                "format": "p4-h264-v1", "codec": "h264", "container": "annex-b",
+        let manifest = |format: &str, fps: u32, codec: bool| {
+            let mut value = serde_json::json!({
+                "format": format,
                 "width": 640, "height": 480, "fps": fps, "families": [],
-            })
+            });
+            if codec {
+                value["codec"] = serde_json::json!("h264");
+                value["container"] = serde_json::json!("annex-b");
+            }
+            value
         };
-        for (profile, good, bad) in [
-            (P4_CUSTOM_READY_PROFILE, 24u32, 15u32),
-            (P4_BUILTIN_READY_PROFILE, 15, 24),
+        // Custom (v11) is MJPEG at 24 fps; builtin keeps H.264 Annex-B at 15 fps.
+        for (profile, format, good, bad, codec) in [
+            (P4_CUSTOM_READY_PROFILE, "p4-mjpeg-v1", 24u32, 15u32, false),
+            (P4_BUILTIN_READY_PROFILE, "p4-h264-v1", 15, 24, true),
         ] {
-            std::fs::write(root.join("p4/manifest.json"), manifest(good).to_string()).unwrap();
+            std::fs::write(root.join("p4/manifest.json"), manifest(format, good, codec).to_string()).unwrap();
             assert!(p4_ready_manifest(&root, profile).is_ok());
-            std::fs::write(root.join("p4/manifest.json"), manifest(bad).to_string()).unwrap();
+            std::fs::write(root.join("p4/manifest.json"), manifest(format, bad, codec).to_string()).unwrap();
             assert!(p4_ready_manifest(&root, profile).is_err());
         }
+        // The custom profile only accepts `p4-mjpeg-v1`; a stale H.264 pack (even
+        // at the profile's own 24 fps) is rejected so the cache re-prepares
+        // instead of mixing formats.
+        let stale = manifest("p4-h264-v1", 24, true);
+        std::fs::write(root.join("p4/manifest.json"), stale.to_string()).unwrap();
+        assert!(p4_ready_manifest(&root, P4_CUSTOM_READY_PROFILE).is_err());
     }
 
     #[test]
@@ -11743,9 +12384,11 @@ manager.activate_memory_test_connection();
                 std::fs::write(appearance.join(format!("f{i}.mp4")), format!("source-{i}")).unwrap();
             }
             let assets = stage_p4_appearance_pack_with_exporter(
-                P4_CUSTOM_READY_PROFILE, &families, &appearance, &data, &root,
+                P4_CUSTOM_READY_PROFILE, P4ExportTier::full_size(), &families, &appearance, &data, &root,
                 |_, output| {
-                    std::fs::write(output, vec![7u8; stream_len]).unwrap();
+                    // Real JPEG concatenation: staging validates and re-indexes the
+                    // bytes, so the size gate must be exercised with a parseable stream.
+                    std::fs::write(output, p4_test_mjpeg_stream(stream_len)).unwrap();
                     Ok(P4ExportedStream { frames: 120, stream_bytes: stream_len as u32, fps: 24, frame_duration_ms: 42, duration_ms: 5_040 })
                 },
             ).unwrap();
@@ -11754,8 +12397,128 @@ manager.activate_memory_test_connection();
         // 11 x 700 KB = 7.3 MiB: fits. 11 x 800 KB = 8.4 MiB: over the 8 MiB budget.
         assert!(p4_pack_fits_device_slot(&build("small", 700_000, 11), P4_CUSTOM_READY_PROFILE).unwrap());
         assert!(!p4_pack_fits_device_slot(&build("big", 800_000, 11), P4_CUSTOM_READY_PROFILE).unwrap());
-        // One clip above the firmware's 2 MiB cache slot is rejected on its own.
+        // One clip above the firmware's 2 MiB cache slot is rejected on its own,
+        // even though each frame stays under the 512 KiB decoder cap.
         assert!(!p4_pack_fits_device_slot(&build("clip", 2 * 1024 * 1024 + 1, 1), P4_CUSTOM_READY_PROFILE).unwrap());
+        // Just under the 2 MiB slot is still accepted by the size gate alone.
+        assert!(p4_pack_fits_device_slot(&build("clip-ok", 2 * 1024 * 1024 - 120 * 4, 1), P4_CUSTOM_READY_PROFILE).unwrap());
+    }
+
+    #[test]
+    fn p4_mjpeg_manifest_indexes_the_exact_bytes_on_disk() {
+        let specs = vec![P4FrameSpec {
+            family_name: "idle.default".to_string(),
+            device_path: "p4/families/sha256-abc.mjpg".to_string(),
+            frames: 3,
+            stream_bytes: 60,
+            fps: 24,
+            frame_duration_ms: 42,
+            duration_ms: 126,
+            audio_device_path: None,
+            frame_sizes: vec![10, 20, 30],
+        }];
+        let manifest = build_p4_video_manifest(P4VideoFormat::Mjpeg, &specs, 640, 480, 24, "pack");
+        assert_eq!(manifest["format"], "p4-mjpeg-v1");
+        assert_eq!(manifest["width"], 640);
+        assert_eq!(manifest["families"][0]["frames"], 3);
+        assert_eq!(manifest["families"][0]["streamBytes"], 60);
+        // frameSizes is exactly what firmware sums to seek each frame, and the sum
+        // equals streamBytes so the on-disk file length is recoverable.
+        let sizes = manifest["families"][0]["frameSizes"].as_array().unwrap();
+        let sum: u64 = sizes.iter().map(|size| size.as_u64().unwrap()).sum();
+        assert_eq!(sizes.len(), 3);
+        assert_eq!(sizes.iter().map(|size| size.as_u64().unwrap()).collect::<Vec<_>>(), vec![10, 20, 30]);
+        assert_eq!(sum, manifest["families"][0]["streamBytes"].as_u64().unwrap());
+        // Firmware reads `format` alone; MJPEG packs omit the H.264-only fields.
+        assert!(manifest.get("codec").is_none());
+        assert!(manifest.get("container").is_none());
+    }
+
+    #[test]
+    fn p4_mjpeg_parser_matches_firmware_byte_layout() {
+        // Three real frames: SOI + filler + EOI, concatenated with no gap.
+        let stream = [
+            &[0xffu8, 0xd8, 0x11, 0x22, 0xff, 0xd9][..],
+            &[0xffu8, 0xd8, 0x33, 0xff, 0xd9][..],
+            &[0xffu8, 0xd8, 0xff, 0xd9][..],
+        ]
+        .concat();
+        let parsed = parse_p4_mjpeg_stream(&stream, 640, 480, 320).unwrap();
+        assert_eq!(parsed.frames, 3);
+        assert_eq!(parsed.frame_sizes, vec![6, 5, 4]);
+        assert_eq!(parsed.stream_bytes as usize, stream.len());
+        // A stray byte between frames desynchronises the device, so reject it.
+        let mut gapped = stream.clone();
+        gapped.insert(6, 0x00);
+        assert!(parse_p4_mjpeg_stream(&gapped, 640, 480, 320).is_err());
+        // A truncated last frame (no EOI) is rejected rather than silently dropped.
+        assert!(parse_p4_mjpeg_stream(&stream[..stream.len() - 1], 640, 480, 320).is_err());
+        // Frames beyond the firmware catalog cap are rejected.
+        assert!(parse_p4_mjpeg_stream(&stream, 640, 480, 2).is_err());
+        // A frame over the 512 KiB decoder buffer is rejected.
+        let mut huge = vec![0xff, 0xd8];
+        huge.extend(std::iter::repeat(0u8).take(P4_MJPEG_MAX_FRAME_BYTES as usize));
+        huge.extend_from_slice(&[0xff, 0xd9]);
+        assert!(parse_p4_mjpeg_stream(&huge, 640, 480, 320).is_err());
+    }
+
+    #[test]
+    fn p4_mjpeg_budget_ladder_drops_quality_before_resolution() {
+        // Q55 -> Q50 -> Q45 at full size, then one half-resolution retry at Q55.
+        assert_eq!(p4_mjpeg_budget_step(640, 480, 55), Some((640, 480, 50)));
+        assert_eq!(p4_mjpeg_budget_step(640, 480, 50), Some((640, 480, 45)));
+        assert_eq!(p4_mjpeg_budget_step(640, 480, 45), Some((512, 384, 55)));
+        assert_eq!(p4_mjpeg_budget_step(512, 384, 55), Some((512, 384, 50)));
+        assert_eq!(p4_mjpeg_budget_step(512, 384, 50), Some((512, 384, 45)));
+        // End of the ladder: the caller must report "unsuitable" instead of exporting.
+        assert_eq!(p4_mjpeg_budget_step(512, 384, 45), None);
+    }
+
+    #[test]
+    fn p4_mjpeg_ffmpeg_args_emit_a_raw_jpeg_frame_stream() {
+        let args = build_p4_mjpeg_ffmpeg_args(
+            Path::new("input.mp4"),
+            Path::new("out.mjpg"),
+            640,
+            480,
+            24.0,
+            320,
+            55,
+            true,
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("fps=24"));
+        assert!(joined.contains("scale=640:480:force_original_aspect_ratio=decrease"));
+        assert!(joined.contains("pad=640:480:(ow-iw)/2:(oh-ih)/2:black"));
+        assert!(joined.contains("-frames:v 320"));
+        assert!(joined.contains("-c:v mjpeg"));
+        assert!(joined.contains("-pix_fmt yuvj420p"));
+        // Q55 on the 100-point ladder maps to ffmpeg qscale 16 (2=best..31=worst).
+        assert_eq!(p4_mjpeg_qscale(55), 16);
+        assert!(joined.contains("-q:v 16"));
+        assert!(joined.contains("-huffman optimal"));
+        // Raw `mjpeg` muxing is the concatenated-frame layout firmware expects.
+        assert!(joined.contains("-f mjpeg"));
+        assert!(!joined.contains("-h264"));
+        let no_optimal = build_p4_mjpeg_ffmpeg_args(
+            Path::new("input.mp4"),
+            Path::new("out.mjpg"),
+            512,
+            384,
+            24.0,
+            320,
+            45,
+            false,
+        )
+        .join(" ");
+        assert!(!no_optimal.contains("-huffman"));
+        // Q45 maps to qscale 18; the ladder is monotonic (lower quality -> higher qscale).
+        assert_eq!(p4_mjpeg_qscale(45), 18);
+        assert_eq!(p4_mjpeg_qscale(50), 17);
+        assert!(p4_mjpeg_qscale(55) < p4_mjpeg_qscale(50));
+        assert!(p4_mjpeg_qscale(50) < p4_mjpeg_qscale(45));
+        assert!(no_optimal.contains("-q:v 18"));
+        assert!(no_optimal.contains("scale=512:384"));
     }
 
     #[test]
@@ -11894,9 +12657,11 @@ manager.activate_memory_test_connection();
             frame_duration_ms: 250,
             duration_ms: 500,
             audio_device_path: None,
+            frame_sizes: Vec::new(),
         }];
 
-        let assets = collect_p4_asset_pack(&staging, &specs, 640, 480, 10).unwrap();
+        let assets =
+            collect_p4_asset_pack(&staging, &specs, 640, 480, 10, P4VideoFormat::H264).unwrap();
 
         assert_eq!(assets.len(), 2);
         assert_eq!(assets[0].kind, "p4-manifest");
@@ -12050,16 +12815,19 @@ manager.activate_memory_test_connection();
 
         let assets = stage_p4_appearance_pack_with_exporter(
             P4_BUILTIN_READY_PROFILE,
+            P4ExportTier::full_size(),
             &families,
             &appearance_dir,
             &app_data_dir,
             &staging,
             |input, output| {
                 assert_eq!(input, appearance_dir.join("idle.default.mp4"));
-                std::fs::write(output, b"h264-stream").unwrap();
+                // Staging re-indexes the bytes on disk, so the fixture must be a
+                // structurally valid P4 stream (one AU = SPS/PPS + AUD + slice).
+                std::fs::write(output, p4_test_h264_stream()).unwrap();
                 Ok(P4ExportedStream {
                     frames: 3,
-                    stream_bytes: 11,
+                    stream_bytes: p4_test_h264_stream().len() as u32,
                     fps: 6,
                     frame_duration_ms: 167,
                     duration_ms: 500,
@@ -12071,6 +12839,8 @@ manager.activate_memory_test_connection();
         assert_eq!(assets.len(), 3);
         assert_eq!(assets[0].device_path, "p4/manifest.json");
         assert!(assets[1].device_path.starts_with("p4/families/sha256-"));
+        assert!(assets[1].device_path.ends_with(".h264"));
+        assert_eq!(assets[1].kind, "p4-h264");
         assert_eq!(assets[2].kind, "p4-audio");
         assert_eq!(assets[2].device_path, "p4/audio/idle.default.wav");
         let manifest: serde_json::Value =
@@ -12106,16 +12876,17 @@ manager.activate_memory_test_connection();
 
         let assets = stage_p4_appearance_pack_with_exporter(
             P4_BUILTIN_READY_PROFILE,
+            P4ExportTier::full_size(),
             &families,
             &appearance_dir,
             &app_data_dir,
             &staging,
             |_, output| {
                 export_count.set(export_count.get() + 1);
-                std::fs::write(output, b"h264").unwrap();
+                std::fs::write(output, p4_test_h264_stream()).unwrap();
                 Ok(P4ExportedStream {
                     frames: 1,
-                    stream_bytes: 4,
+                    stream_bytes: p4_test_h264_stream().len() as u32,
                     fps: 5,
                     frame_duration_ms: 200,
                     duration_ms: 200,

@@ -179,7 +179,7 @@ fn validate_plan(p:&Plan)->Result<(),String>{
         let f=p.files.iter().find(|f|f.device_path==a.device_path).ok_or("undeclared production file")?;
         regular(&f.source_path)?;need(a.source_path==f.source_path&&fs::metadata(&f.source_path).map_err(|_|"pack file metadata")?.len()==f.bytes
             &&digest(&f.source_path)?==f.sha256&&asset_checksum_hex(&fs::read(&f.source_path).map_err(|_|"pack file read")?)==f.checksum,"pack file bytes/hash/FNV differ")?;
-        total+=f.bytes;if f.device_path.ends_with(".h264"){raw+=f.bytes;}
+        total+=f.bytes;if f.device_path.ends_with(".h264")||f.device_path.ends_with(".mjpg"){raw+=f.bytes;}
     }
     need(total==p.expected_bytes&&raw==p.expected_raw_bytes&&raw>0,"pack total/raw bytes differ")?;
     if let Some(id)=&p.custom_pack_id{need(hex(id,64),"custom pack pin invalid")?;}
