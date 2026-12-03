@@ -65,10 +65,29 @@ static inline uint16_t pet_fade_pixel(uint16_t from, uint16_t to, unsigned w) {
   return (uint16_t)(m | (m >> 16));
 }
 
-/* In place: dst holds the new frame on entry and the blend on return. */
+/* 128-bit vector kernel + portable fallback (ESP32-P4 PIE on GCC targets). */
+#include "pet_p4_fade_pie.inc"
+
+/* In place: dst holds the new frame on entry and the blend on return.
+ * Runs of 8 pixels at a 16-byte co-alignment go through the 128-bit vector
+ * kernel; the scalar head and tail keep the result bit-identical everywhere,
+ * including misaligned buffers and non-P4 targets. */
 static inline void pet_fade_blend_rows(uint16_t *dst, const uint16_t *from, size_t pixels, unsigned w) {
   if (!dst || !from || w >= PET_FADE_STEPS) return;
   if (w == 0) { memcpy(dst, from, pixels * sizeof(*dst)); return; }
+  const unsigned d_off = (unsigned)((uintptr_t)dst & (PET_FADE_VEC_BYTES - 1u));
+  const unsigned f_off = (unsigned)((uintptr_t)from & (PET_FADE_VEC_BYTES - 1u));
+  if (d_off == f_off) {
+    /* Same 16-byte phase: a scalar head realigns both cursors at once. */
+    size_t head = (size_t)((PET_FADE_VEC_BYTES - d_off) & (PET_FADE_VEC_BYTES - 1u)) / 2u;
+    if (head > pixels) head = pixels;
+    size_t i = 0;
+    for (; i < head; i++) dst[i] = pet_fade_pixel(from[i], dst[i], w);
+    const size_t body = (pixels - i) & ~(size_t)(PET_FADE_VEC_PIXELS - 1u);
+    if (body) pet_fade_blend_rows_vec(dst + i, from + i, body, w);
+    for (i += body; i < pixels; i++) dst[i] = pet_fade_pixel(from[i], dst[i], w);
+    return;
+  }
   for (size_t i = 0; i < pixels; i++) dst[i] = pet_fade_pixel(from[i], dst[i], w);
 }
 

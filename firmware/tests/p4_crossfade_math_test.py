@@ -41,6 +41,63 @@ PREAMBLE = r"""
 #include "pet_p4_fade.h"
 
 static int abs_int(int x) { return x < 0 ? -x : x; }
+
+/* ---- verbatim pre-SIMD reference (pet_p4_fade.h before the vector kernel) ---- */
+#define REF_FADE_SPREAD_MASK 0x07E0F81FU
+static uint16_t ref_pixel(uint16_t from, uint16_t to, unsigned w) {
+    uint32_t f = ((uint32_t)from | ((uint32_t)from << 16)) & REF_FADE_SPREAD_MASK;
+    uint32_t t = ((uint32_t)to | ((uint32_t)to << 16)) & REF_FADE_SPREAD_MASK;
+    uint32_t m = ((t * w + f * (32u - w)) >> 5) & REF_FADE_SPREAD_MASK;
+    return (uint16_t)(m | (m >> 16));
+}
+static void ref_blend_rows(uint16_t *dst, const uint16_t *from, size_t pixels, unsigned w) {
+    if (!dst || !from || w >= 32u) return;
+    if (w == 0) { memcpy(dst, from, pixels * sizeof(*dst)); return; }
+    for (size_t i = 0; i < pixels; i++) dst[i] = ref_pixel(from[i], dst[i], w);
+}
+
+/* ---- lane-exact C model of the PIE register flow in pet_p4_fade_pie.inc ----
+ * Mirrors the esp.* instruction sequence 1:1 with 16-bit lane truncation:
+ * vmul.s16/vadd.s16 as wrapping u16 ops (all products stay <= 2016, so the
+ * saturating and wrapping modes agree), vsld.16/vsrd.16 as u16 lane shifts,
+ * andq/orq as u16 lane logic. */
+static void vec_model_rows(uint16_t *dst, const uint16_t *from, size_t pixels, unsigned w) {
+    const uint16_t W = (uint16_t)w, NW = (uint16_t)(PET_FADE_STEPS - w), GM = 0x07E0u;
+    for (size_t blk = 0; blk < pixels; blk += 8) {
+        for (int j = 0; j < 8; ++j) {
+            uint16_t to = dst[blk + (size_t)j], fr = from[blk + (size_t)j];
+            uint16_t acc, q1;
+            uint16_t out = 0;
+            /* red: q0 = from >> 11, q1 = to >> 11, field ((acc >> 5) << 11) */
+            uint16_t f = (uint16_t)(fr >> 11), t = (uint16_t)(to >> 11);
+            acc = (uint16_t)((uint16_t)(t * W) + (uint16_t)(f * NW));
+            q1 = (uint16_t)(acc >> 5);
+            q1 = (uint16_t)(q1 << 11);
+            out = (uint16_t)(out | q1);
+            /* green: (x & 0x07E0) >> 5, field (acc & 0x07E0) */
+            f = (uint16_t)((uint16_t)(fr & GM) >> 5);
+            t = (uint16_t)((uint16_t)(to & GM) >> 5);
+            acc = (uint16_t)((uint16_t)(t * W) + (uint16_t)(f * NW));
+            q1 = (uint16_t)(acc & GM);
+            out = (uint16_t)(out | q1);
+            /* blue: (x << 11) >> 11, field (acc >> 5) */
+            f = (uint16_t)(((uint16_t)(fr << 11)) >> 11);
+            t = (uint16_t)(((uint16_t)(to << 11)) >> 11);
+            acc = (uint16_t)((uint16_t)(t * W) + (uint16_t)(f * NW));
+            q1 = (uint16_t)(acc >> 5);
+            out = (uint16_t)(out | q1);
+            dst[blk + (size_t)j] = out;
+        }
+    }
+}
+
+static uint32_t rng_state = 0x9e3779b9u;
+static uint32_t rng_next(void) {
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 17;
+    rng_state ^= rng_state << 5;
+    return rng_state;
+}
 """
 
 
@@ -208,3 +265,103 @@ int main(void) {
     return 0;
 }
 """, "fade_cancel")
+
+
+def test_blend_rows_matches_pre_simd_implementation_on_random_inputs(tmp_path):
+    """The refactored pet_fade_blend_rows must stay byte-identical to the
+    pre-SIMD loop over random rows, weights and lengths."""
+    compile_run(tmp_path, PREAMBLE + r"""
+int main(void) {
+    enum { N = 97 };
+    static uint16_t a[N], b[N], from[N];
+    for (unsigned round = 0; round < 40000; ++round) {
+        const unsigned n = 1 + (rng_next() % N);
+        for (unsigned i = 0; i < N; ++i) {
+            from[i] = (uint16_t)rng_next();
+            a[i] = b[i] = (uint16_t)rng_next();
+        }
+        const unsigned w = rng_next() % 35u; /* covers 0, 1..31, 32+ early-out */
+        ref_blend_rows(a, from, n, w);
+        pet_fade_blend_rows(b, from, n, w);
+        if (memcmp(a, b, sizeof(a)) != 0) {
+            printf("FAIL round=%u n=%u w=%u\n", round, n, w);
+            return 1;
+        }
+    }
+    return 0;
+}
+""", "fade_rows_random_equiv")
+
+
+def test_blend_rows_dispatch_chunking_matches_reference(tmp_path):
+    """Every buffer alignment and length must route through the head/body/tail
+    split (or the mismatch fallback) without changing a single pixel."""
+    compile_run(tmp_path, PREAMBLE + r"""
+int main(void) {
+    enum { BASE = 256, MAXN = 40 };
+    static uint16_t base_a[BASE + 16], base_b[BASE + 16], base_f[BASE + 16];
+    for (unsigned d_off = 0; d_off < 8; ++d_off) {
+        for (unsigned f_off = 0; f_off < 8; ++f_off) {
+            for (unsigned n = 0; n <= MAXN; ++n) {
+                for (unsigned wi = 0; wi < 6; ++wi) {
+                    static const unsigned ws[6] = {0u, 1u, 7u, 31u, 32u, 33u};
+                    const unsigned w = ws[wi];
+                    for (unsigned i = 0; i < BASE + 16; ++i) {
+                        base_f[i] = (uint16_t)rng_next();
+                        base_a[i] = base_b[i] = (uint16_t)rng_next();
+                    }
+                    ref_blend_rows(base_a + d_off, base_f + f_off, n, w);
+                    pet_fade_blend_rows(base_b + d_off, base_f + f_off, n, w);
+                    if (memcmp(base_a, base_b, sizeof(base_a)) != 0) {
+                        printf("FAIL d_off=%u f_off=%u n=%u w=%u\n", d_off, f_off, n, w);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    /* One full logical frame at the production call shape (640x480). */
+    enum { FRAME = 640 * 480 };
+    static uint16_t frame_t[FRAME], frame_a[FRAME], frame_b[FRAME], frame_f[FRAME];
+    for (unsigned i = 0; i < FRAME; ++i) {
+        frame_f[i] = (uint16_t)rng_next();
+        frame_t[i] = (uint16_t)rng_next();
+    }
+    for (unsigned w = 1; w < PET_FADE_STEPS; w += 7) {
+        memcpy(frame_a, frame_t, sizeof(frame_a));
+        memcpy(frame_b, frame_t, sizeof(frame_b));
+        ref_blend_rows(frame_a, frame_f, FRAME, w);
+        pet_fade_blend_rows(frame_b, frame_f, FRAME, w);
+        if (memcmp(frame_a, frame_b, sizeof(frame_a)) != 0) {
+            printf("FAIL frame w=%u\n", w);
+            return 1;
+        }
+    }
+    return 0;
+}
+""", "fade_rows_dispatch_chunking")
+
+
+def test_pie_lane_model_is_bit_identical_to_pixel_formula(tmp_path):
+    """The C model of the PIE register flow (pet_p4_fade_pie.inc) must match
+    pet_fade_pixel byte-for-byte: the asm is a transcription of this model."""
+    compile_run(tmp_path, PREAMBLE + r"""
+int main(void) {
+    enum { N = 64 };
+    static uint16_t a[N], model[N], from[N];
+    for (unsigned round = 0; round < 60000; ++round) {
+        const unsigned w = 1 + (rng_next() % (PET_FADE_STEPS - 1));
+        for (unsigned i = 0; i < N; ++i) {
+            from[i] = (uint16_t)rng_next();
+            a[i] = model[i] = (uint16_t)rng_next();
+        }
+        for (unsigned i = 0; i < N; ++i) a[i] = pet_fade_pixel(from[i], a[i], w);
+        vec_model_rows(model, from, N, w);
+        if (memcmp(a, model, sizeof(a)) != 0) {
+            printf("FAIL round=%u w=%u\n", round, w);
+            return 1;
+        }
+    }
+    return 0;
+}
+""", "fade_pie_lane_model")
