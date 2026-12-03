@@ -8469,13 +8469,9 @@ fn p4_ready_manifest(
             width == Some(u64::from(P4_APPEARANCE_WIDTH))
                 && height == Some(u64::from(P4_APPEARANCE_HEIGHT))
         }
-        // Only the two ladder rungs this exporter can emit, never an arbitrary size.
-        P4VideoFormat::Mjpeg => {
-            (width == Some(u64::from(P4_APPEARANCE_WIDTH))
-                && height == Some(u64::from(P4_APPEARANCE_HEIGHT)))
-                || (width == Some(u64::from(P4_MJPEG_FALLBACK_WIDTH))
-                    && height == Some(u64::from(P4_MJPEG_FALLBACK_HEIGHT)))
-        }
+        // Only the ladder rungs this exporter can emit, never an arbitrary size.
+        P4VideoFormat::Mjpeg => P4_MJPEG_TIER_LADDER
+            .contains(&(width.unwrap_or(0) as u32, height.unwrap_or(0) as u32)),
     };
     if !codec_ok
         || !dimensions_ok
@@ -9572,6 +9568,21 @@ const P4_MJPEG_MAX_FRAME_BYTES: u32 = 512 * 1024;
 /// Half-resolution rung of the MJPEG budget ladder (640x480 -> 512x384).
 const P4_MJPEG_FALLBACK_WIDTH: u32 = 512;
 const P4_MJPEG_FALLBACK_HEIGHT: u32 = 384;
+/// Second downsized rung (448x336), same 4:3 frame the pads and scales emit.
+const P4_MJPEG_SMALL_WIDTH: u32 = 448;
+const P4_MJPEG_SMALL_HEIGHT: u32 = 336;
+/// Floor rung (384x288): below this the frame is too coarse for the panel.
+const P4_MJPEG_TINY_WIDTH: u32 = 384;
+const P4_MJPEG_TINY_HEIGHT: u32 = 288;
+/// Every MJPEG frame geometry the exporter may emit and the manifest may declare.
+/// Firmware accepts any WxH (<= 512 KiB/frame JPEG), so the ladder is purely a
+/// host-side budget instrument.
+const P4_MJPEG_TIER_LADDER: &[(u32, u32)] = &[
+    (P4_APPEARANCE_WIDTH, P4_APPEARANCE_HEIGHT),
+    (P4_MJPEG_FALLBACK_WIDTH, P4_MJPEG_FALLBACK_HEIGHT),
+    (P4_MJPEG_SMALL_WIDTH, P4_MJPEG_SMALL_HEIGHT),
+    (P4_MJPEG_TINY_WIDTH, P4_MJPEG_TINY_HEIGHT),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct P4MjpegStream {
@@ -9638,16 +9649,21 @@ fn parse_p4_mjpeg_stream(
 }
 
 /// Next cheaper MJPEG tier after the current one, or `None` at the floor.
-/// Quality goes first: dropping Q55->Q50 costs less visible detail than halving
+/// Quality goes first: dropping Q55->Q50 costs less visible detail than shrinking
 /// the pixels, and intra-only MJPEG has no temporal prediction to lean on.
+/// Only after Q45 does the step walk to the next resolution rung (640x480 ->
+/// 512x384 -> 448x336 -> 384x288) at Q55.
 fn p4_mjpeg_budget_step(width: u32, height: u32, quality: u8) -> Option<(u32, u32, u8)> {
-    let half_resolution = width <= P4_MJPEG_FALLBACK_WIDTH;
-    match (half_resolution, quality) {
-        (false, 55) => Some((width, height, 50)),
-        (false, 50) => Some((width, height, 45)),
-        (false, _) => Some((P4_MJPEG_FALLBACK_WIDTH, P4_MJPEG_FALLBACK_HEIGHT, 55)),
-        (true, 55) => Some((width, height, 50)),
-        (true, 50) => Some((width, height, 45)),
+    match quality {
+        55 => Some((width, height, 50)),
+        50 => Some((width, height, 45)),
+        45 => {
+            let index = P4_MJPEG_TIER_LADDER
+                .iter()
+                .position(|&(w, h)| (w, h) == (width, height))?;
+            let &(next_width, next_height) = P4_MJPEG_TIER_LADDER.get(index + 1)?;
+            Some((next_width, next_height, 55))
+        }
         _ => None,
     }
 }
@@ -12464,14 +12480,23 @@ manager.activate_memory_test_connection();
 
     #[test]
     fn p4_mjpeg_budget_ladder_drops_quality_before_resolution() {
-        // Q55 -> Q50 -> Q45 at full size, then one half-resolution retry at Q55.
+        // Q55 -> Q50 -> Q45 at one resolution, then the next resolution rung at Q55.
         assert_eq!(p4_mjpeg_budget_step(640, 480, 55), Some((640, 480, 50)));
         assert_eq!(p4_mjpeg_budget_step(640, 480, 50), Some((640, 480, 45)));
         assert_eq!(p4_mjpeg_budget_step(640, 480, 45), Some((512, 384, 55)));
         assert_eq!(p4_mjpeg_budget_step(512, 384, 55), Some((512, 384, 50)));
         assert_eq!(p4_mjpeg_budget_step(512, 384, 50), Some((512, 384, 45)));
+        // 448x336 and 384x288 extend the ladder below the old 512x384 floor.
+        assert_eq!(p4_mjpeg_budget_step(512, 384, 45), Some((448, 336, 55)));
+        assert_eq!(p4_mjpeg_budget_step(448, 336, 55), Some((448, 336, 50)));
+        assert_eq!(p4_mjpeg_budget_step(448, 336, 50), Some((448, 336, 45)));
+        assert_eq!(p4_mjpeg_budget_step(448, 336, 45), Some((384, 288, 55)));
+        assert_eq!(p4_mjpeg_budget_step(384, 288, 55), Some((384, 288, 50)));
+        assert_eq!(p4_mjpeg_budget_step(384, 288, 50), Some((384, 288, 45)));
         // End of the ladder: the caller must report "unsuitable" instead of exporting.
-        assert_eq!(p4_mjpeg_budget_step(512, 384, 45), None);
+        assert_eq!(p4_mjpeg_budget_step(384, 288, 45), None);
+        // Off-ladder geometry never invents a rung.
+        assert_eq!(p4_mjpeg_budget_step(320, 240, 45), None);
     }
 
     #[test]
