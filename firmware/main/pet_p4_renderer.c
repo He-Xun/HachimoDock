@@ -192,6 +192,22 @@ _Static_assert(CONFIG_ESP_H264_DUAL_TASK_PRIORITY == PET_P4_H264_SECONDARY_TASK_
 _Static_assert(CONFIG_ESP_H264_DUAL_TASK_CORE == 1,
   "Secondary decode scheduling requires the dedicated second core");
 #endif
+/* MJPEG dual-core pipeline: pre-decode the next JPEG frame on core 1 while
+ * core 0 scales, blends and submits the current frame to the LCD DMA. This
+ * overlaps the 15 ms hardware JPEG decode with the ~16 ms LCD scanout window
+ * so the two operations run in parallel rather than back-to-back.
+ * Requires a second DMA-aligned JPEG output buffer (~614 KB PSRAM). The
+ * pipeline runs only while the same MJPEG clip is playing; any clip switch,
+ * cache miss, or prefetch failure falls back to the synchronous decode path.
+ * Not compatible with the H264 path: each codec manages its own pipeline. */
+#ifndef PET_P4_MJPEG_PREFETCH
+#define PET_P4_MJPEG_PREFETCH 0
+#endif
+#if PET_P4_MJPEG_PREFETCH
+#define PET_P4_MJPEG_PREFETCH_TASK_STACK_BYTES 2048U
+/* Match the H264 pack priority: runs on core 1, below render, above storage. */
+#define PET_P4_MJPEG_PREFETCH_TASK_PRIORITY PET_P4_H264_PACK_TASK_PRIORITY
+#endif
 #define P4_BOOT_DIAGNOSTIC_MS 3000ULL
 #define PET_P4_UI_WIDTH 640
 #define PET_P4_UI_HEIGHT 480
@@ -285,12 +301,102 @@ static esp_err_t ppa_trace_srm(pet_ppa_trace_op_t kind,ppa_srm_oper_config_t *co
   portEXIT_CRITICAL(&g_ppa_trace_mux);
   return result;
 }
+
+/* PPA BLEND client and cross-fade buffers — declared before blend_fade_ppa()
+ * which references them. The larger static-variable block below (line ~400)
+ * declares jpeg_input/output, framebuffer and other non-blend globals. */
+static uint16_t *g_fade_buf;
+static uint16_t *g_blend_output_buf;
+static ppa_client_handle_t g_ppa_blend_client;
+static bool g_framebuffer_ppa_compatible;  /* also needed by blend_fade_ppa */
+static bool g_fade_buf_ppa_compatible;
+static bool g_ppa_blend_init_attempted;
+static bool g_ppa_blend_available;
+static bool g_logged_ppa_blend;
+static bool g_logged_ppa_blend_fallback;
+
+/* Accelerated cross-fade blend via PPA BLEND hardware.
+ * bg = g_fade_buf (old frame, weight = 255-alpha), fg = g_framebuffer (new
+ * frame, weight = alpha). PPA writes the blended result to g_blend_output_buf.
+ * On success the g_framebuffer and g_blend_output_buf pointers are swapped so
+ * the blended image becomes the framebuffer for the rest of the frame.
+ * Returns true on success; caller must fall back to pet_fade_blend_rows on
+ * false. All three buffers must be PPA_BUFFER_ALIGNMENT aligned and allocated
+ * with MALLOC_CAP_SPIRAM|MALLOC_CAP_DMA. */
+static bool blend_fade_ppa(uint8_t alpha8) {
+  if (!g_ppa_blend_available || !g_ppa_blend_client
+      || !g_fade_buf_ppa_compatible || !g_framebuffer_ppa_compatible
+      || !g_blend_output_buf || !g_fade_buf || !g_framebuffer) {
+    return false;
+  }
+  /* PPA BLEND: out = fg * (alpha/255) + bg * ((255-alpha)/255).
+   * bg = old frame (g_fade_buf), fg = new frame (g_framebuffer). */
+  ppa_blend_oper_config_t blend = {
+    .in_bg = {
+      .buffer = g_fade_buf,
+      .pic_w  = PET_P4_UI_WIDTH,
+      .pic_h  = PET_P4_UI_HEIGHT,
+      .block_w = PET_P4_UI_WIDTH,
+      .block_h = PET_P4_UI_HEIGHT,
+      .block_offset_x = 0,
+      .block_offset_y = 0,
+      .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
+    },
+    .in_fg = {
+      .buffer = g_framebuffer,
+      .pic_w  = PET_P4_UI_WIDTH,
+      .pic_h  = PET_P4_UI_HEIGHT,
+      .block_w = PET_P4_UI_WIDTH,
+      .block_h = PET_P4_UI_HEIGHT,
+      .block_offset_x = 0,
+      .block_offset_y = 0,
+      .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
+    },
+    .out = {
+      .buffer      = g_blend_output_buf,
+      .buffer_size = PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t),
+      .pic_w  = PET_P4_UI_WIDTH,
+      .pic_h  = PET_P4_UI_HEIGHT,
+      .block_offset_x = 0,
+      .block_offset_y = 0,
+      .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
+    },
+    /* Use fixed alpha on both layers: fg_alpha = alpha8, bg_alpha = 255-alpha8. */
+    .bg_alpha_update_mode = PPA_ALPHA_FIX_VALUE,
+    .bg_alpha_fix_val     = (uint32_t)(255U - (unsigned)alpha8),
+    .fg_alpha_update_mode = PPA_ALPHA_FIX_VALUE,
+    .fg_alpha_fix_val     = (uint32_t)alpha8,
+    .bg_ck_en = false,
+    .fg_ck_en = false,
+    .mode = PPA_TRANS_MODE_BLOCKING,
+  };
+  esp_err_t err = ppa_do_blend(g_ppa_blend_client, &blend);
+  if (err != ESP_OK) {
+    if (!g_logged_ppa_blend_fallback) {
+      ESP_LOGW(TAG, "P4 PPA blend failed (%s); falling back to CPU lerp",
+               esp_err_to_name(err));
+      g_logged_ppa_blend_fallback = true;
+    }
+    return false;
+  }
+  /* Swap framebuffer and blend-output pointers. The blended result is now
+   * in g_framebuffer; the old framebuffer becomes the new blend scratch. */
+  uint16_t *tmp = g_framebuffer;
+  g_framebuffer = g_blend_output_buf;
+  g_blend_output_buf = tmp;
+  if (!g_logged_ppa_blend) {
+    ESP_LOGD(TAG, "P4 cross-fade via PPA blend hardware");
+    g_logged_ppa_blend = true;
+  }
+  return true;
+}
+
 static size_t g_jpeg_input_capacity;
 static size_t g_jpeg_output_capacity;
 static bool g_jpeg_input_dma_compatible;
 static bool g_jpeg_output_dma_compatible;
 static bool g_jpeg_decoder_init_attempted;
-static bool g_framebuffer_ppa_compatible;
+/* g_framebuffer_ppa_compatible declared earlier (before blend_fade_ppa). */
 static bool g_ppa_init_attempted;
 static bool g_native_framebuffer_ppa_compatible;
 static bool g_logged_hardware_decoder;
@@ -306,9 +412,19 @@ static char g_decoder_fs_path[80];
 static char g_rendered_family[PET_P4_ASSET_FAMILY_MAX];
 static pet_p4_behavior_t g_behavior;
 /* Cross-fade state: snapshot buffer holds the last good pet frame (640×480×2 B
- * in PSRAM). g_fade tracks the state machine; g_fade_prev_valid gates capture. */
+ * in PSRAM). g_fade tracks the state machine; g_fade_prev_valid gates capture.
+ * PPA blend acceleration: g_ppa_blend_client offloads the per-pixel lerp.
+ * g_blend_output_buf is a third 64B-aligned PSRAM frame used as the PPA blend
+ * destination (PPA blend cannot write to either input buffer in-place). After
+ * the blend, the framebuffer and blend-output pointers are swapped so the
+ * blended result becomes the framebuffer for LCD scanout. Both g_fade_buf and
+ * g_blend_output_buf must be allocated with PPA_BUFFER_ALIGNMENT to meet the
+ * PPA DMA alignment requirement. Falls back to the CPU lerp path when PPA is
+ * unavailable, the blend client was not registered, or the blend operation
+ * fails. The CPU path is preserved bit-for-bit as the reference. */
 static pet_fade_t g_fade;
-static uint16_t *g_fade_buf;
+/* g_fade_buf, g_blend_output_buf, g_ppa_blend_client and blend flags
+ * declared earlier (before blend_fade_ppa) so the function can reference them. */
 static bool g_fade_prev_valid;
 static EXT_RAM_BSS_ATTR pet_p4_miniapp_sprite_pack_t g_miniapp_sprites;
 // Only the main render task uses these snapshots. Keep large views off its
@@ -385,6 +501,159 @@ static atomic_uint g_h264_pack_offered;
 static unsigned g_h264_pack_generation;
 static atomic_uint g_h264_pack_completed;
 static uint32_t g_h264_pack_takeovers, g_h264_pack_max_wait_us, g_h264_pack_slow_joins;
+
+#if PET_P4_MJPEG_PREFETCH
+/* MJPEG prefetch pipeline state. The render thread writes the job descriptor
+ * under the g_mjpeg_prefetch_mux, then gives g_mjpeg_prefetch_start to wake
+ * the core-1 worker. The worker decodes into g_jpeg_output2 and takes
+ * g_mjpeg_prefetch_done when finished. The render thread polls (non-blocking
+ * try-take) before attempting synchronous decode; a miss falls back gracefully.
+ * The clip path + frame index act as a cache key: a stale prefetch is discarded
+ * and re-issued for the next frame. */
+typedef struct {
+  /* Written by the render thread, read by the worker (under prefetch mux). */
+  const uint8_t *src;          /* Pointer into the PSRAM stream, stable while pinned. */
+  uint32_t       size;         /* Compressed JPEG frame bytes. */
+  int            frame_index;  /* Which MJPEG frame this is. */
+  char           clip_path[80];/* Full clip FS path for key validation. */
+  /* Written by the worker after decode completes. */
+  int decoded_width;
+  int decoded_height;
+  int decoded_stride;
+  bool decoded_ok;
+} pet_mjpeg_prefetch_job_t;
+static pet_mjpeg_prefetch_job_t g_mjpeg_prefetch_job;
+static uint16_t *g_jpeg_output2;        /* Second JPEG decode output buffer. */
+static bool      g_jpeg_output2_dma_compatible;
+static TaskHandle_t      g_mjpeg_prefetch_task;
+static SemaphoreHandle_t g_mjpeg_prefetch_start;  /* render→worker: kick decode */
+static SemaphoreHandle_t g_mjpeg_prefetch_done;   /* worker→render: decode ready */
+static SemaphoreHandle_t g_jpeg_engine_mutex;     /* serializes HW JPEG engine access */
+static bool g_mjpeg_prefetch_task_init_attempted;
+static portMUX_TYPE g_mjpeg_prefetch_mux = portMUX_INITIALIZER_UNLOCKED;
+/* Diagnostic counters (render thread only after task starts). */
+static uint32_t g_mjpeg_prefetch_hits;
+static uint32_t g_mjpeg_prefetch_misses;
+static uint32_t g_mjpeg_prefetch_skips; /* frame already consuming, no room */
+
+/* Core-1 worker: waits for a decode job, runs hardware JPEG (or TJPGD) decode
+ * into g_jpeg_output2, then signals done. Serializes JPEG engine access with
+ * the render thread via g_jpeg_engine_mutex; uses the shared g_jpeg_input
+ * buffer (safe because the mutex ensures only one decode runs at a time). */
+static void mjpeg_prefetch_worker(void *arg) {
+  (void)arg;
+  for (;;) {
+    xSemaphoreTake(g_mjpeg_prefetch_start, portMAX_DELAY);
+    /* Read the job descriptor under the lock, then work outside it. */
+    portENTER_CRITICAL(&g_mjpeg_prefetch_mux);
+    pet_mjpeg_prefetch_job_t job = g_mjpeg_prefetch_job;
+    portEXIT_CRITICAL(&g_mjpeg_prefetch_mux);
+    job.decoded_ok = false;
+    job.decoded_width = 0; job.decoded_height = 0; job.decoded_stride = 0;
+    if (job.src && job.size && g_jpeg_output2 && g_jpeg_output2_dma_compatible
+        && g_jpeg_engine_mutex) {
+      /* Acquire the JPEG engine mutex; drop the prefetch if the render thread
+       * holds it too long (render decode should finish before we compete). */
+      if (xSemaphoreTake(g_jpeg_engine_mutex,
+                         pdMS_TO_TICKS(PET_P4_HARDWARE_JPEG_TIMEOUT_MS * 2)) == pdTRUE) {
+        memcpy(g_jpeg_input, job.src, job.size);
+        esp_err_t hw_err = ESP_ERR_INVALID_STATE;
+        bool ok = decode_jpeg_frame_hardware(
+          g_jpeg_input, job.size,
+          &job.decoded_width, &job.decoded_height, &job.decoded_stride, &hw_err
+        );
+        if (ok) {
+          size_t copy_bytes = (size_t)job.decoded_stride * (size_t)job.decoded_height
+                              * sizeof(uint16_t);
+          if (copy_bytes <= (size_t)PET_P4_ASSET_WIDTH * (size_t)PET_P4_ASSET_HEIGHT
+                            * sizeof(uint16_t)) {
+            memcpy(g_jpeg_output2, g_jpeg_output, copy_bytes);
+            job.decoded_ok = true;
+          }
+        }
+        xSemaphoreGive(g_jpeg_engine_mutex);
+      }
+    }
+    /* Publish result under the lock, then signal the render thread. */
+    portENTER_CRITICAL(&g_mjpeg_prefetch_mux);
+    g_mjpeg_prefetch_job.decoded_ok     = job.decoded_ok;
+    g_mjpeg_prefetch_job.decoded_width  = job.decoded_width;
+    g_mjpeg_prefetch_job.decoded_height = job.decoded_height;
+    g_mjpeg_prefetch_job.decoded_stride = job.decoded_stride;
+    portEXIT_CRITICAL(&g_mjpeg_prefetch_mux);
+    xSemaphoreGive(g_mjpeg_prefetch_done);
+  }
+}
+
+/* Called by the render thread after consuming a frame: kick the prefetch for
+ * next_frame from the given PSRAM stream pointer. No-op if the task is not
+ * available or the buffer is already busy. */
+static void mjpeg_prefetch_kick(const uint8_t *stream_base, size_t stream_size,
+                                 const uint32_t *frame_sizes, int next_frame,
+                                 int total_frames, const char *clip_path) {
+  if (!g_mjpeg_prefetch_task || !g_mjpeg_prefetch_start || !g_mjpeg_prefetch_done
+      || next_frame < 0 || next_frame >= total_frames || !stream_base || !clip_path) {
+    return;
+  }
+  /* Don't kick if a decode is already in flight (semaphore count > 0). */
+  if (uxSemaphoreGetCount(g_mjpeg_prefetch_start) > 0) {
+    g_mjpeg_prefetch_skips++;
+    return;
+  }
+  /* Compute the compressed frame offset within the stream. */
+  size_t offset = 0;
+  for (int i = 0; i < next_frame; i++) offset += (size_t)frame_sizes[i];
+  uint32_t fsz = (uint32_t)frame_sizes[next_frame];
+  if (fsz == 0 || fsz > PET_P4_MAX_JPEG_BYTES
+      || offset > stream_size || fsz > stream_size - offset) {
+    return;
+  }
+  portENTER_CRITICAL(&g_mjpeg_prefetch_mux);
+  g_mjpeg_prefetch_job.src         = stream_base + offset;
+  g_mjpeg_prefetch_job.size        = fsz;
+  g_mjpeg_prefetch_job.frame_index = next_frame;
+  g_mjpeg_prefetch_job.decoded_ok  = false;
+  snprintf(g_mjpeg_prefetch_job.clip_path, sizeof(g_mjpeg_prefetch_job.clip_path),
+           "%s", clip_path);
+  portEXIT_CRITICAL(&g_mjpeg_prefetch_mux);
+  xSemaphoreGive(g_mjpeg_prefetch_start);
+}
+
+/* Called by the render thread before the synchronous decode: checks whether a
+ * matching prefetch result is ready. Returns true and swaps g_jpeg_output ↔
+ * g_jpeg_output2 on a hit so the render thread can proceed directly to scale.
+ * Sets *out_w, *out_h, *out_stride on a hit. */
+static bool mjpeg_prefetch_consume(int frame_index, const char *clip_path,
+                                   int *out_w, int *out_h, int *out_stride) {
+  if (!g_mjpeg_prefetch_task || !g_mjpeg_prefetch_done) return false;
+  /* Non-blocking: only consume if the result is already waiting. */
+  if (xSemaphoreTake(g_mjpeg_prefetch_done, 0) != pdTRUE) {
+    g_mjpeg_prefetch_misses++;
+    return false;
+  }
+  portENTER_CRITICAL(&g_mjpeg_prefetch_mux);
+  bool match = g_mjpeg_prefetch_job.decoded_ok
+            && g_mjpeg_prefetch_job.frame_index == frame_index
+            && strncmp(g_mjpeg_prefetch_job.clip_path, clip_path,
+                       sizeof(g_mjpeg_prefetch_job.clip_path)) == 0;
+  int w = g_mjpeg_prefetch_job.decoded_width;
+  int h = g_mjpeg_prefetch_job.decoded_height;
+  int s = g_mjpeg_prefetch_job.decoded_stride;
+  portEXIT_CRITICAL(&g_mjpeg_prefetch_mux);
+  if (!match || w <= 0 || h <= 0 || !g_jpeg_output2) {
+    g_mjpeg_prefetch_misses++;
+    return false;
+  }
+  /* Swap the two output buffers: the prefetched decode is now in g_jpeg_output
+   * and the render thread can proceed straight to scale_asset_frame_to_display. */
+  uint16_t *tmp = g_jpeg_output;
+  g_jpeg_output  = g_jpeg_output2;
+  g_jpeg_output2 = tmp;
+  *out_w = w; *out_h = h; *out_stride = s;
+  g_mjpeg_prefetch_hits++;
+  return true;
+}
+#endif /* PET_P4_MJPEG_PREFETCH */
 
 typedef struct {
   uint8_t *bytes;
@@ -852,6 +1121,13 @@ static void record_render_performance(
     g_render_perf.over_budget,
     PET_P4_RENDER_PERF_WINDOW
   );
+#if PET_P4_MJPEG_PREFETCH
+  ESP_LOGD(TAG,
+    "P4 mjpeg-prefetch hits=%u misses=%u skips=%u",
+    (unsigned)g_mjpeg_prefetch_hits,
+    (unsigned)g_mjpeg_prefetch_misses,
+    (unsigned)g_mjpeg_prefetch_skips);
+#endif
   /* Same frame as max, not a mixture of independently averaged/maxed stages. */
   const pet_p4_render_peak_t *peak = &g_render_perf.peak;
   ESP_LOGD(
@@ -3578,8 +3854,11 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
     {
       uint8_t fade_weight8 = 0;
       if (g_fade_buf && g_framebuffer && pet_fade_weight(&g_fade, (uint64_t)now_ms, &fade_weight8)) {
-        unsigned w5 = pet_fade_alpha5(fade_weight8);
-        pet_fade_blend_rows(g_framebuffer, g_fade_buf, (size_t)PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT, w5);
+        /* Try PPA hardware blend first; fall back to CPU lerp. */
+        if (!blend_fade_ppa(fade_weight8)) {
+          unsigned w5 = pet_fade_alpha5(fade_weight8);
+          pet_fade_blend_rows(g_framebuffer, g_fade_buf, (size_t)PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT, w5);
+        }
       }
     }
     if (track_selected_asset) *presented_frame = frame;
@@ -3616,17 +3895,41 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
     return false;
   }
   int64_t copy_started_us = esp_timer_get_time();
-  memcpy(g_jpeg_input, stream->bytes + offset, frame_size);
-  pet_p4_render_trace_add(&g_render_trace.copy_us,
-    elapsed_us_clamped(copy_started_us, esp_timer_get_time()));
-
   int decoded_width = 0;
   int decoded_height = 0;
   int decoded_stride = 0;
+  bool decoded = false;
+  bool decoded_with_hardware = false;
+#if PET_P4_MJPEG_PREFETCH
+  /* Fast path: check if the prefetch worker already decoded this frame.
+   * On a hit, g_jpeg_output is swapped to point to the prefetched pixels and
+   * we skip the memcpy + hardware decode entirely. */
+  decoded = mjpeg_prefetch_consume(frame_index, fs_path,
+                                   &decoded_width, &decoded_height, &decoded_stride);
+  if (decoded) {
+    decoded_with_hardware = true;
+    g_last_decode_us = 0; /* Decode already happened off the critical path. */
+    g_render_trace.decode_outer_us = 0;
+    g_render_trace.copy_us = 0;
+  }
+#endif /* PET_P4_MJPEG_PREFETCH */
+  if (!decoded) {
+    memcpy(g_jpeg_input, stream->bytes + offset, frame_size);
+    pet_p4_render_trace_add(&g_render_trace.copy_us,
+      elapsed_us_clamped(copy_started_us, esp_timer_get_time()));
+#if PET_P4_MJPEG_PREFETCH
+    /* Acquire the engine mutex before the synchronous decode so we don't race
+     * the prefetch worker. The mutex is non-blocking on the render thread since
+     * the worker should be idle while the render thread is in its decode window.
+     * Use a generous timeout to ensure no deadlock even under heavy load. */
+    if (g_jpeg_engine_mutex) xSemaphoreTake(g_jpeg_engine_mutex,
+                                             pdMS_TO_TICKS(PET_P4_HARDWARE_JPEG_TIMEOUT_MS * 3));
+#endif
+
   esp_err_t hardware_decode_err = ESP_ERR_INVALID_STATE;
   JRESULT decode_err = JDR_OK;
   int64_t decode_started_us = esp_timer_get_time();
-  bool decoded_with_hardware = decode_jpeg_frame_hardware(
+  decoded_with_hardware = decode_jpeg_frame_hardware(
     g_jpeg_input,
     frame_size,
     &decoded_width,
@@ -3634,7 +3937,7 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
     &decoded_stride,
     &hardware_decode_err
   );
-  bool decoded = decoded_with_hardware;
+  decoded = decoded_with_hardware;
   if (!decoded) {
     g_render_trace.backend = PET_RENDER_BACKEND_JPEG_TJPGD;
     g_render_trace.fallback |= PET_RENDER_FALLBACK_JPEG_TJPGD;
@@ -3671,6 +3974,17 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
       );
       g_logged_asset_failure = true;
     }
+#if PET_P4_MJPEG_PREFETCH
+    if (g_jpeg_engine_mutex) xSemaphoreGive(g_jpeg_engine_mutex);
+#endif
+    note_asset_decode_failure();
+    return false;
+  }
+#if PET_P4_MJPEG_PREFETCH
+  if (g_jpeg_engine_mutex) xSemaphoreGive(g_jpeg_engine_mutex);
+#endif
+  } /* end !decoded (synchronous path) */
+  if (!decoded) {
     note_asset_decode_failure();
     return false;
   }
@@ -3697,8 +4011,11 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
   pet_fade_presented(&g_fade, (uint64_t)now_ms);
   uint8_t fade_weight8 = 0;
   if (g_fade_buf && g_framebuffer && pet_fade_weight(&g_fade, (uint64_t)now_ms, &fade_weight8)) {
-    unsigned w5 = pet_fade_alpha5(fade_weight8);
-    pet_fade_blend_rows(g_framebuffer, g_fade_buf, (size_t)PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT, w5);
+    /* Try PPA hardware blend first; fall back to CPU lerp. */
+    if (!blend_fade_ppa(fade_weight8)) {
+      unsigned w5 = pet_fade_alpha5(fade_weight8);
+      pet_fade_blend_rows(g_framebuffer, g_fade_buf, (size_t)PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT, w5);
+    }
   }
   if (!g_logged_asset || strcmp(g_rendered_family, asset.family) != 0) {
     ESP_LOGD(TAG, "rendering P4 family=%s asset=%s", asset.family, asset.path);
@@ -3707,6 +4024,16 @@ static __attribute__((noinline)) bool render_asset_pet_frame(const pet_p4_runtim
   }
   note_asset_decode_success();
   *presented_frame = frame_index;
+#if PET_P4_MJPEG_PREFETCH
+  /* Kick the core-1 prefetch worker to pre-decode the next frame of this clip
+   * while the render thread proceeds to overlay drawing and LCD submission.
+   * The next render cycle will find the result ready and skip the decode. */
+  {
+    int next_frame = (frame_index + 1) % asset.frames;
+    mjpeg_prefetch_kick(stream->bytes, stream->size, asset.frame_sizes,
+                        next_frame, asset.frames, fs_path);
+  }
+#endif /* PET_P4_MJPEG_PREFETCH */
   return true;
 }
 
@@ -7656,11 +7983,34 @@ esp_err_t pet_p4_renderer_init(void) {
     if (!g_framebuffer) g_framebuffer = (uint16_t *) heap_caps_malloc(PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t), MALLOC_CAP_8BIT);
   }
   if (!g_fade_buf) {
-    /* Cross-fade snapshot buffer: one full logical frame in PSRAM. Best-effort;
-     * the fade feature degrades gracefully when memory is tight. */
-    g_fade_buf = (uint16_t *) heap_caps_malloc(
-      PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t),
-      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+    /* Cross-fade snapshot buffer: one full logical frame in PSRAM.
+     * Allocated with DMA-compatible alignment so PPA BLEND can use it
+     * directly as a source without an extra copy. Best-effort: the fade
+     * feature degrades gracefully to the CPU lerp path when memory is tight. */
+    g_fade_buf = (uint16_t *) heap_caps_aligned_calloc(
+      PET_P4_PPA_BUFFER_ALIGNMENT,
+      PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT,
+      sizeof(uint16_t),
+      MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA
+    );
+    g_fade_buf_ppa_compatible = g_fade_buf != NULL;
+    if (!g_fade_buf) {
+      g_fade_buf = (uint16_t *) heap_caps_malloc(
+        PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT * sizeof(uint16_t),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+      );
+    }
+  }
+  if (!g_blend_output_buf) {
+    /* PPA BLEND output scratch: one full logical frame, same alignment as
+     * g_framebuffer and g_fade_buf. After a successful blend the framebuffer
+     * and blend-output pointers are swapped in-place, so this buffer alternates
+     * roles. Best-effort: missing buffer disables the PPA blend path. */
+    g_blend_output_buf = (uint16_t *) heap_caps_aligned_calloc(
+      PET_P4_PPA_BUFFER_ALIGNMENT,
+      PET_P4_UI_WIDTH * PET_P4_UI_HEIGHT,
+      sizeof(uint16_t),
+      MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA
     );
   }
   renderer_init_native_buffers();
@@ -7757,6 +8107,35 @@ esp_err_t pet_p4_renderer_init(void) {
       ESP_LOGW(TAG, "P4 PPA output buffer unavailable; using CPU rotation");
     }
   }
+  if (!g_ppa_blend_init_attempted) {
+    g_ppa_blend_init_attempted = true;
+    /* PPA BLEND client for cross-fade acceleration. Requires both the fade
+     * snapshot buffer and the blend output scratch to be DMA-aligned. The
+     * SRM client must already be available (same PPA peripheral). */
+    if (g_ppa_srm_client && g_fade_buf_ppa_compatible
+        && g_framebuffer_ppa_compatible && g_blend_output_buf) {
+      ppa_client_config_t blend_cfg = {
+        .oper_type = PPA_OPERATION_BLEND,
+        .max_pending_trans_num = 1,
+        .data_burst_length = PPA_DATA_BURST_LENGTH_128,
+      };
+      esp_err_t blend_err = ppa_register_client(&blend_cfg, &g_ppa_blend_client);
+      if (blend_err != ESP_OK) {
+        g_ppa_blend_client = NULL;
+        g_ppa_blend_available = false;
+        ESP_LOGW(
+          TAG,
+          "P4 PPA blend client init failed (%s); cross-fade uses CPU lerp",
+          esp_err_to_name(blend_err)
+        );
+      } else {
+        g_ppa_blend_available = true;
+        ESP_LOGD(TAG, "P4 PPA blend client ready; cross-fade via hardware");
+      }
+    } else {
+      ESP_LOGD(TAG, "P4 PPA blend unavailable (buffers); cross-fade uses CPU lerp");
+    }
+  }
   if (!g_jpeg_decoder_init_attempted) {
     g_jpeg_decoder_init_attempted = true;
     if (g_jpeg_input_dma_compatible && g_jpeg_output_dma_compatible) {
@@ -7777,6 +8156,67 @@ esp_err_t pet_p4_renderer_init(void) {
       ESP_LOGW(TAG, "P4 JPEG DMA buffers unavailable; using TJPGD fallback");
     }
   }
+#if PET_P4_MJPEG_PREFETCH
+  /* MJPEG dual-core prefetch pipeline init. Allocates a second DMA-aligned
+   * JPEG output buffer and spawns a core-1 worker that pre-decodes the next
+   * frame while the render thread handles scale, blend and LCD submission. */
+  if (!g_mjpeg_prefetch_task_init_attempted) {
+    g_mjpeg_prefetch_task_init_attempted = true;
+    if (!g_jpeg_output2) {
+      size_t out2_cap = (size_t)PET_P4_ASSET_WIDTH * (size_t)PET_P4_ASSET_HEIGHT
+                        * sizeof(uint16_t);
+      jpeg_decode_memory_alloc_cfg_t out2_cfg = {
+        .buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER,
+      };
+      size_t out2_allocated = 0;
+      g_jpeg_output2 = (uint16_t *) jpeg_alloc_decoder_mem(
+        out2_cap, &out2_cfg, &out2_allocated
+      );
+      g_jpeg_output2_dma_compatible = g_jpeg_output2 != NULL;
+      if (!g_jpeg_output2) {
+        g_jpeg_output2 = (uint16_t *) heap_caps_malloc(
+          out2_cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+        );
+      }
+    }
+    if (g_jpeg_output2 && g_jpeg_decoder) {
+      g_mjpeg_prefetch_start = xSemaphoreCreateBinary();
+      g_mjpeg_prefetch_done  = xSemaphoreCreateBinary();
+      /* Mutex (count=1) serializes hardware JPEG engine access between render
+       * thread and prefetch worker. Created here with an initial give so the
+       * render thread can always acquire it immediately on the first frame. */
+      g_jpeg_engine_mutex = xSemaphoreCreateMutex();
+      BaseType_t task_result = (g_mjpeg_prefetch_start && g_mjpeg_prefetch_done
+                                && g_jpeg_engine_mutex)
+        ? xTaskCreatePinnedToCore(
+            mjpeg_prefetch_worker,
+            "mjpeg-prefetch",
+            PET_P4_MJPEG_PREFETCH_TASK_STACK_BYTES,
+            NULL,
+            PET_P4_MJPEG_PREFETCH_TASK_PRIORITY,
+            &g_mjpeg_prefetch_task,
+            1   /* core 1: same as H264 pack and secondary decoder */
+          )
+        : pdFAIL;
+      if (task_result != pdPASS) {
+        if (g_mjpeg_prefetch_start) vSemaphoreDelete(g_mjpeg_prefetch_start);
+        if (g_mjpeg_prefetch_done)  vSemaphoreDelete(g_mjpeg_prefetch_done);
+        if (g_jpeg_engine_mutex)    vSemaphoreDelete(g_jpeg_engine_mutex);
+        g_mjpeg_prefetch_start = NULL;
+        g_mjpeg_prefetch_done  = NULL;
+        g_mjpeg_prefetch_task  = NULL;
+        g_jpeg_engine_mutex    = NULL;
+        ESP_LOGW(TAG, "P4 MJPEG prefetch task unavailable; using synchronous decode");
+      } else {
+        ESP_LOGD(TAG, "P4 MJPEG prefetch task ready on core 1");
+      }
+    } else {
+      ESP_LOGD(TAG,
+        "P4 MJPEG prefetch skipped (output2=%p decoder=%p)",
+        (void *)g_jpeg_output2, (void *)g_jpeg_decoder);
+    }
+  }
+#endif /* PET_P4_MJPEG_PREFETCH */
   return ESP_OK;
 }
 
