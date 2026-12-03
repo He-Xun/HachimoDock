@@ -146,13 +146,14 @@ int main(void) {
     /* start_ms = 4000 - 33 = 3967 */
     assert(f.start_ms == 4000 - PET_FADE_LEAD_MS);
 
-    /* At start: weight is 0 (< 255 and fade is running). */
+    /* At start (elapsed = LEAD_MS = 33 ms): weight is > 0 due to lead. */
     assert(pet_fade_weight(&f, 4000, &w));
-    assert(w == 0);
+    assert(w > 0 && w < 50);  /* 33*255/250 = 33 */
 
-    /* At 125 ms elapsed: weight is ~127. */
+    /* At 125 ms after presented (elapsed from start_ms = 125+33 = 158 ms):
+     * weight = 158*255/250 = 161. */
     assert(pet_fade_weight(&f, 4000 + 125, &w));
-    assert(w >= 125 && w <= 129);
+    assert(w >= 155 && w <= 170);
 
     /* At or past PET_P4_FADE_MS: fade ends, returns false. */
     assert(!pet_fade_weight(&f, f.start_ms + PET_P4_FADE_MS, &w));
