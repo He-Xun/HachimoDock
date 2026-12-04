@@ -540,6 +540,9 @@ static uint32_t g_mjpeg_prefetch_skips; /* frame already consuming, no room */
  * into g_jpeg_output2, then signals done. Serializes JPEG engine access with
  * the render thread via g_jpeg_engine_mutex; uses the shared g_jpeg_input
  * buffer (safe because the mutex ensures only one decode runs at a time). */
+static bool decode_jpeg_frame_hardware(const uint8_t *input, size_t input_size,
+    int *out_width, int *out_height, int *out_stride, esp_err_t *out_error);
+
 static void mjpeg_prefetch_worker(void *arg) {
   (void)arg;
   for (;;) {
